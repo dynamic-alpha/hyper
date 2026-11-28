@@ -64,7 +64,8 @@
 (defn live-route-index
   "Get an indexed map of the current routes for O(1) lookups by name."
   [app-state*]
-  (index-routes (live-routes app-state*)))
+  (or (some-> (:router @app-state*) reitit/options ::index)
+      (index-routes (live-routes app-state*))))
 
 (defn resolve-title
   "Resolve a title value. If it's a fn, call it with the request.
@@ -155,11 +156,14 @@
 
    opts:
    - :param-transformer  Malli transformer for route params.
-   - :middleware         Ring middleware applied to every route."
-  [routes {:keys [param-transformer middleware]}]
+   - :middleware         Ring middleware applied to every route.
+   - :route-index        Pre-built {route-name → route-data} map; indexed from
+                         `routes` when omitted."
+  [routes {:keys [param-transformer middleware route-index]}]
   (ring/router routes
                {:conflicts nil
                 :compile   -compile-result
+                ::index    (or route-index (index-routes routes))
                 :data      {:coercion   (-param-coercion (or param-transformer default-malli-transformer))
                             :middleware (vec middleware)}}))
 

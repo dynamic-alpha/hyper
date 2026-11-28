@@ -132,6 +132,20 @@
       (is (contains? idx :home))
       (is (= identity (:get (idx :home)))))))
 
+(deftest live-route-index-uses-compiled-router-index-test
+  (testing "uses the index compiled into :router without calling index-routes"
+    (let [router     (routes/build-router sample-routes {})
+          app-state* (atom (assoc (state/init-state)
+                                  :router router
+                                  :routes sample-routes))
+          calls      (atom 0)]
+      (with-redefs [routes/index-routes (fn [_]
+                                          (swap! calls inc)
+                                          {})]
+        (let [idx (routes/live-route-index app-state*)]
+          (is (= 0 @calls))
+          (is (= "Home" (:title (:home idx)))))))))
+
 (deftest resolve-title-test
   (testing "nil returns nil"
     (is (nil? (routes/resolve-title nil {}))))

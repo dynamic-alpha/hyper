@@ -22,6 +22,13 @@
   `(h/create-handler routes :brotli {:quality 6})`. The quality is from 0 to
   11 and defaults to 5. `:brotli false` turns compression off.
 
+### Performance
+
+- Route index - The route-name index is compiled once into the router at
+  `create-handler` time (and rebuilt when a routes Var changes) instead of
+  constructing a new `reitit.core/router` on every `h/navigate` link and
+  render.
+
 ### Bug Fixes
 
 - Component attributes - An `h/expr` or `h/action` passed as a `defc`

@@ -19,6 +19,7 @@
             [malli.transform :as mt]
             [matcher-combinators.matchers :as m]
             [matcher-combinators.test :refer [match?]]
+            [reitit.core :as reitit]
             [ring.core.protocols]
             [taoensso.telemere :as t])
   (:import [java.io OutputStream]))
@@ -882,6 +883,82 @@
           response   (handler {:uri "/" :request-method :get})]
       (is (= 200 (:status response)))
       (is (.contains (:body response) "Static")))))
+
+(deftest test-navigate-reuses-compiled-route-index
+  (testing "rendering many h/navigate links does not reconstruct a router"
+    (let [app-state*   (atom (state/init-state))
+          routes       [["/" {:name  :home
+                              :title "Home"
+                              :get   (fn [_req]
+                                       [:nav
+                                        (for [i (range 20)]
+                                          [:a (h/navigate :item {:id (str i)}) (str "Item " i)])])}]
+                        ["/items/:id" {:name  :item
+                                       :title "Item"
+                                       :get   (fn [_req] [:div "Item"])}]]
+          handler      (server/create-handler routes app-state*)
+          router-calls (atom 0)
+          index-calls  (atom 0)]
+      (with-redefs [reitit/router       (let [orig reitit/router]
+                                          (fn [& args]
+                                            (swap! router-calls inc)
+                                            (apply orig args)))
+                    routes/index-routes (let [orig routes/index-routes]
+                                          (fn [& args]
+                                            (swap! index-calls inc)
+                                            (apply orig args)))]
+        (let [resp (handler {:uri "/" :request-method :get})]
+          (is (= 200 (:status resp)))
+          (is (string/includes? (:body resp) "/items/0"))
+          (is (string/includes? (:body resp) "/items/19"))
+          (is (= 0 @router-calls))
+          (is (= 0 @index-calls))))))
+
+  (testing "redefining a routes Var recompiles the router and index once immediately"
+    (let [app-state*  (atom (state/init-state))
+          v1-routes   [["/" {:name  :home
+                             :title "V1"
+                             :get   (fn [_req] [:a (h/navigate :home) "V1"])}]]
+          v2-routes   [["/" {:name  :home
+                             :title "V2"
+                             :get   (fn [_req] [:a (h/navigate :about) "About"])}]
+                       ["/about" {:name  :about
+                                  :title "About V2"
+                                  :get   (fn [_req] [:div "About"])}]]
+          routes-var  (intern *ns* (gensym "nav-routes-") v1-routes)
+          handler     (server/create-handler routes-var app-state*)
+          initial-rtr (:router @app-state*)
+          index-calls (atom 0)
+          build-calls (atom 0)]
+      (try
+        (with-redefs [routes/build-router (let [orig routes/build-router]
+                                            (fn [& args]
+                                              (swap! build-calls inc)
+                                              (apply orig args)))
+                      routes/index-routes (let [orig routes/index-routes]
+                                            (fn [& args]
+                                              (swap! index-calls inc)
+                                              (apply orig args)))]
+          ;; Redefining the Var immediately rebuilds the router once (no request yet)
+          (alter-var-root routes-var (constantly v2-routes))
+          (is (= 1 @build-calls))
+          (is (not (identical? initial-rtr (:router @app-state*))))
+          (is (= "About V2" (:title (:about (routes/live-route-index app-state*)))))
+          (is (= 0 @index-calls))
+
+          ;; Subsequent HTTP requests do not rebuild the router again
+          (let [resp (handler {:uri "/" :request-method :get})]
+            (is (= 200 (:status resp)))
+            (is (string/includes? (:body resp) "About V2"))
+            (is (= 1 @build-calls))
+            (is (= 0 @index-calls))))
+        (finally
+          (#'server/-do-stop nil app-state*)))
+
+      ;; After stop, redefining the Var no longer rebuilds the stopped server's router
+      (let [router-at-stop (:router @app-state*)]
+        (alter-var-root routes-var (constantly v1-routes))
+        (is (identical? router-at-stop (:router @app-state*)))))))
 
 (deftest test-base-path
   (testing "Default (no :base-path) uses /hyper/* paths"

@@ -619,9 +619,9 @@
             ;; - routes/head Vars: re-defs trigger re-renders for all tabs
             ;; - component registry: REPL redefinition hot-swaps the client-components
             ;;   bundle over SSE (the head update carries the new content-hashed URL).
-            (let [{:keys [routes-source head]} @app-state*]
-              (doseq [source (conj (filterv var? [routes-source head])
-                                   component/registry*)]
+            (let [{:keys [head]} @app-state*]
+              (doseq [source (cond-> [component/registry*]
+                               (var? head) (conj head))]
                 (subview/register-watch! app-state* tab-id source :tab)))))
         ;; Kick the initial full render, then run the loop until shutdown/disconnect.
         (rq/enqueue-full-render! render-queue)
@@ -1926,13 +1926,21 @@ action({
                              flat-routes)
         router         (routes/build-router (concat system-routes wrapped-routes)
                                             {:param-transformer (:param-transformer @app-state*)
+                                             :route-index       (into {}
+                                                                      (keep (fn [[_path data]]
+                                                                              (when-let [n (:name data)]
+                                                                                [n data])))
+                                                                      flat-routes)
                                              :middleware        [-wrap-coercion-errors
-                                                                 ring-coercion/coerce-request-middleware]})]
-    ;; Store the flattened routes and router in app-state for access during actions/renders/navigation
+                                                                 ring-coercion/coerce-request-middleware]})
+        ring-handler   (ring/ring-handler router default-handler)]
+    ;; Store the flattened routes, router, and Ring handler in app-state so
+    ;; actions/renders/navigation and tab watchers see updates atomically.
     (swap! app-state* assoc
            :router router
-           :routes flat-routes)
-    (ring/ring-handler router default-handler)))
+           :routes flat-routes
+           :ring-handler ring-handler)
+    ring-handler))
 
 (defn- wrap-static
   "Optionally serve static assets.
@@ -2235,23 +2243,23 @@ action({
          initial-routes  (if (var? routes) @routes routes)
          initial-handler (build-ring-handler initial-routes app-state* page-wrapper system-routes default-handler)
          handler         (if (var? routes)
-                           ;; Dynamic: rebuild router when the routes Var is redefined.
-                           ;; Uses identical? since a re-def always creates a new object,
-                           ;; avoiding deep equality checks on every request.
-                           (let [cached (atom {:routes  initial-routes
-                                               :handler initial-handler})]
+                           ;; Dynamic: rebuild router whenever the routes Var changes.
+                           ;; Updating :router in app-state* notifies connected tabs via
+                           ;; watch/setup-watchers! once the new router is in place.
+                           (do
+                             (add-watch routes [::routes-watch app-state*]
+                                        (fn [_ _ old-routes new-routes]
+                                          (when-not (identical? old-routes new-routes)
+                                            (t/catch->error! {:id :hyper.error/routes-reload :catch-val nil}
+                                                             (do
+                                                               (t/log! {:level :info
+                                                                        :id    :hyper.event/routes-reload
+                                                                        :msg   "Routes changed, rebuilding router"})
+                                                               (build-ring-handler new-routes app-state*
+                                                                                   page-wrapper system-routes
+                                                                                   default-handler))))))
                              (fn [req]
-                               (let [current-routes @routes]
-
-                                 (when-not (identical? current-routes (:routes @cached))
-                                   (t/log! {:level :info
-                                            :id    :hyper.event/routes-reload
-                                            :msg   "Routes changed, rebuilding router"})
-                                   (let [h (build-ring-handler current-routes app-state*
-                                                               page-wrapper system-routes
-                                                               default-handler)]
-                                     (reset! cached {:routes current-routes :handler h})))
-                                 ((:handler @cached) req))))
+                               ((:ring-handler @app-state*) req)))
                            ;; Static: use the compiled handler directly
                            initial-handler)
          handler-with-mw
@@ -2283,6 +2291,9 @@ action({
    SSE requests and throws a TimeoutException."
   [server app-state*]
   (when app-state*
+    (when-let [routes-source (:routes-source @app-state*)]
+      (when (var? routes-source)
+        (remove-watch routes-source [::routes-watch app-state*])))
     (when-let [reaper (:reaper @app-state*)]
       ((:stop! reaper))
       (swap! app-state* dissoc :reaper))

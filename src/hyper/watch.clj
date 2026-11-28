@@ -72,6 +72,9 @@
                    ;; handled by the subview engine (mount-scoped teardown on
                    ;; page-view remount), not here.
                    (when (or route-changed?
+                             (and (:router new-state)
+                                  (not (identical? (:router old-state)
+                                                   (:router new-state))))
                              (not= (get-in old-state global-path)
                                    (get-in new-state global-path))
                              (not= (session old-state)

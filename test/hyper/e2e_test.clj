@@ -676,7 +676,7 @@
                       (select-keys old-state
                                    [:routes-source
                                     :head
-                                    :router :routes])))))
+                                    :router :routes :ring-handler])))))
     (f)))
 
 ;; ---------------------------------------------------------------------------
