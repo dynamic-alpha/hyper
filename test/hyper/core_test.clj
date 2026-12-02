@@ -96,9 +96,10 @@
           session-id "test-session-3"
           tab-id     "test_tab_2"
           executed   (atom false)]
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (hy/action (reset! executed true))
               action-js   (str action-expr)]
           (is (datastar/datastar-expr? action-expr))
@@ -107,7 +108,7 @@
           ;; Extract action ID and execute it
           (let [action-id (second (re-find #"@hyperAction\('([^']+)'" action-js))]
             (is (some? action-id))
-            ((get-in @app-state* [:actions action-id :fn]) nil)
+            ((get-in @context/*rendered-actions* [action-id :fn]) nil)
             (is @executed)))))))
 
 (defn- make-test-context
@@ -169,12 +170,13 @@
           app-state* (:hyper/app-state ctx)
           tab-id     (:hyper/tab-id ctx)]
 
-      (binding [context/*request* ctx]
+      (binding [context/*request*          ctx
+                context/*rendered-actions* (atom {})]
         (let [nav-attrs (hy/navigate :about)
               action-id (second (re-find #"@hyperAction\('([^']+)'"
                                          (str (:data-on:click__prevent nav-attrs))))
               _         (do (is (some? action-id))
-                            ((get-in @app-state* [:actions action-id :fn]) nil))
+                            ((get-in @context/*rendered-actions* [action-id :fn]) nil))
               route     (state/get-tab-route app-state* tab-id)]
           ;; Route state should be updated
           (is (= :about (:name route)))
@@ -371,16 +373,17 @@
           session-id "test-session-cp"
           tab-id     "test_tab_cp"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action (reset! (hy/tab-cursor :query) $value)))]
           (is (string? action-expr))
           (is (.contains action-expr "@hyperAction("))
           (is (.contains action-expr "{value:evt.target.value}"))
           (let [action-id (second (re-find #"@hyperAction\('([^']+)'" action-expr))]
             (is (some? action-id))
-            ((get-in @app-state* [:actions action-id :fn]) {:value "hello"})
+            ((get-in @context/*rendered-actions* [action-id :fn]) {:value "hello"})
             (is (= "hello" (get-in @app-state* [:tabs tab-id :data :query]))))))))
 
   (testing "$checked client param generates an @hyperAction expression"
@@ -388,14 +391,15 @@
           session-id "test-session-cp"
           tab-id     "test_tab_cp"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action (reset! (hy/tab-cursor :dark?) $checked)))]
           (is (.contains action-expr "checked:evt.target.checked"))
           (let [action-id (second (re-find #"@hyperAction\('([^']+)'" action-expr))]
             (is (some? action-id))
-            ((get-in @app-state* [:actions action-id :fn]) {:checked true})
+            ((get-in @context/*rendered-actions* [action-id :fn]) {:checked true})
             (is (= true (get-in @app-state* [:tabs tab-id :data :dark?]))))))))
 
   (testing "$key client param generates an @hyperAction expression"
@@ -403,14 +407,15 @@
           session-id "test-session-cp"
           tab-id     "test_tab_cp"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action (reset! (hy/tab-cursor :last-key) $key)))]
           (is (.contains action-expr "key:evt.key"))
           (let [action-id (second (re-find #"@hyperAction\('([^']+)'" action-expr))]
             (is (some? action-id))
-            ((get-in @app-state* [:actions action-id :fn]) {:key "Enter"})
+            ((get-in @context/*rendered-actions* [action-id :fn]) {:key "Enter"})
             (is (= "Enter" (get-in @app-state* [:tabs tab-id :data :last-key]))))))))
 
   (testing "$form-data client param generates an @hyperAction expression"
@@ -418,14 +423,15 @@
           session-id "test-session-cp"
           tab-id     "test_tab_cp"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action (reset! (hy/tab-cursor :form) $form-data)))]
           (is (.contains action-expr "formData:Object.fromEntries"))
           (let [action-id (second (re-find #"@hyperAction\('([^']+)'" action-expr))]
             (is (some? action-id))
-            ((get-in @app-state* [:actions action-id :fn]) {:formData {:email "a@b.com" :name "Alice"}})
+            ((get-in @context/*rendered-actions* [action-id :fn]) {:formData {:email "a@b.com" :name "Alice"}})
             (is (= {:email "a@b.com" :name "Alice"}
                    (get-in @app-state* [:tabs tab-id :data :form]))))))))
 
@@ -434,9 +440,10 @@
           session-id "test-session-cp"
           tab-id     "test_tab_cp"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action (swap! (hy/tab-cursor :count 0) inc)))]
           (is (.contains action-expr "@hyperAction("))
           (is (not (.contains action-expr ", {")))))))
@@ -446,9 +453,10 @@
           session-id "test-session-cp"
           tab-id     "test_tab_cp"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action (do (reset! (hy/tab-cursor :val) $value)
                                               (reset! (hy/tab-cursor :k) $key))))]
           (is (.contains action-expr "@hyperAction("))
@@ -461,9 +469,10 @@
           session-id "test-session-js"
           tab-id     "test_tab_js"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action {:when "evt.key === 'Enter'"}
                                           (reset! (hy/tab-cursor :val) $value)))]
           (is (string? action-expr))
@@ -475,7 +484,7 @@
           ;; Verify action executes correctly with client params
           (let [action-id (second (re-find #"@hyperAction\('([^']+)'" action-expr))]
             (is (some? action-id))
-            ((get-in @app-state* [:actions action-id :fn]) {:value "hello"})
+            ((get-in @context/*rendered-actions* [action-id :fn]) {:value "hello"})
             (is (= "hello" (get-in @app-state* [:tabs tab-id :data :val]))))))))
 
   (testing "empty :when string treated as no JS injection"
@@ -483,9 +492,10 @@
           session-id "test-session-js"
           tab-id     "test_tab_js"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action {:when ""} (reset! (hy/tab-cursor :val) $value)))]
           (is (.contains action-expr "@hyperAction("))
           (is (.contains action-expr ", {"))
@@ -497,9 +507,10 @@
           session-id "test-session-js"
           tab-id     "test_tab_js"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (let [action-expr (str (hy/action {:when (hy/expr (= evt.key "Enter"))}
                                           (reset! (hy/tab-cursor :val) $value)))]
           (is (.startsWith action-expr "(evt.key === \"Enter\") && "))
@@ -510,9 +521,10 @@
           session-id "test-session-js"
           tab-id     "test_tab_js"]
       (state/get-or-create-tab! app-state* session-id tab-id)
-      (binding [context/*request* {:hyper/session-id session-id
-                                   :hyper/tab-id     tab-id
-                                   :hyper/app-state  app-state*}]
+      (binding [context/*request*          {:hyper/session-id session-id
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*rendered-actions* (atom {})]
         (is (thrown-with-msg?
               Exception #"must evaluate to an h/expr"
               (hy/action {:when 42} (reset! (hy/tab-cursor :val) $value))))))))

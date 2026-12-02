@@ -15,6 +15,7 @@
                                                :hyper/router     nil}
              context/*action-idx*             (atom 0)
              context/*region-path*            []
+             context/*rendered-actions*       (atom {})
              context/*registered-subview-ids* (atom #{})]
      ~@body))
 
@@ -154,8 +155,8 @@
   (testing ":key gives an action a stable id independent of render order"
     (let [app-state* (new-tab)]
       (rendering app-state* "t"
-                 (h/action {:key "save"} (constantly :ok)))
-      (is (some? (get-in @app-state* [:actions "a_t_save"]))))))
+                 (h/action {:key "save"} (constantly :ok))
+                 (is (some? (get @context/*rendered-actions* "a_t_save")))))))
 
 (deftest test-key->token
   (testing "simple values pass through id-safe; complex values hash"

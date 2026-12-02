@@ -361,8 +361,8 @@
              ;; Serialize body HTML first - this forces lazy hiccup
              ;; sequences (for, map, etc.) which may call h/action and
              ;; register actions during realization.  We must read
-             ;; *registered-action-ids* AFTER serialization so the
-             ;; accumulator captures every action the render produced.
+             ;; *rendered-actions* AFTER serialization so the accumulator
+             ;; captures every action the render produced.
              (let [body        (unwrap-body raw-body)
                    body-html   (if (vector? body)
                                  (c/html body)
@@ -372,7 +372,6 @@
                    title       (routes/resolve-title title-spec req)
                    head        (resolve-full-head app-state* req)
                    declared    @context/*declared-signals*
-                   action-ids  @context/*registered-action-ids*
                    subview-ids @context/*registered-subview-ids*]
                ;; Flush default-value inits and any other cursor writes
                ;; from the overlay to the live atom in a single swap.
@@ -382,7 +381,6 @@
                 :body-html              body-html
                 :url                    url
                 :declared-signals       declared
-                :registered-action-ids  action-ids
                 :registered-subview-ids subview-ids
                 :render-version         (actions/record-render!
                                           app-state* tab-id

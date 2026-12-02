@@ -43,7 +43,6 @@
 ;; can track which action IDs are live.  After render, stale actions
 ;; (present in the previous cycle but absent from this one) are removed
 ;; in a single atomic swap — no cleanup-before-render gap needed.
-(def ^:dynamic *registered-action-ids* nil)
 
 ;; The actions a render pass registered, as {action-id action-data}.
 ;; Bound to (atom {}) before each render; stored afterwards under the
@@ -207,7 +206,6 @@
    #'*action-idx*             (atom 0)
    #'*region-path*            []
    #'*declared-signals*       (atom [])
-   #'*registered-action-ids*  (atom #{})
    #'*rendered-actions*       (atom {})
    #'*registered-subview-ids* (atom #{})
    #'*render-guard*           (make-guard (get @app-state* :render-guard :warn))
@@ -223,7 +221,6 @@
    #'*action-idx*             (atom 0)
    #'*region-path*            []
    #'*declared-signals*       (atom [])
-   #'*registered-action-ids*  (atom #{})
    #'*rendered-actions*       (atom {})
    #'*registered-subview-ids* (atom #{})
    ;; Partial reactive renders have no setup phase — the body is a pure

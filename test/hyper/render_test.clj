@@ -264,7 +264,7 @@
       (is (.contains event "bbb")))))
 
 (deftest test-lazy-hiccup-actions-in-registered-ids
-  (testing "Actions inside lazy sequences (for/map) are included in registered-action-ids"
+  (testing "Actions inside lazy sequences (for/map) are recorded on the render"
     (let [app-state* (atom (state/init-state))
           session-id "test-session-lazy-actions"
           tab-id     "test_tab_lazy_actions"
@@ -278,21 +278,13 @@
       (state/get-or-create-tab! app-state* session-id tab-id)
       (render/register-render-fn! app-state* tab-id render-fn)
 
-      (let [result (render/render-tab app-state* session-id tab-id)]
-        (is (= 3 (count (:registered-action-ids result)))
-            "All 3 actions from the lazy `for` should appear in registered-action-ids")
-
-        ;; Simulate what the server renderer loop does after render:
-        ;; sweep stale actions using the returned live set.
-        (actions/sweep-stale-tab-actions! app-state* tab-id (:registered-action-ids result))
-
-        (is (= 3 (count (get-in @app-state* [:actions-by-tab tab-id])))
-            "All 3 actions should survive the sweep")
-
-        ;; Verify each action is still executable
-        (doseq [action-id (:registered-action-ids result)]
-          (is (some? (get-in @app-state* [:actions action-id]))
-              (str "Action " action-id " should still exist after sweep")))))))
+      (let [{:keys [render-version]} (render/render-tab app-state* session-id tab-id)
+            rendered                 (get-in @app-state* [:tabs tab-id :renders :page :versions render-version :actions])]
+        (is (= 3 (count rendered))
+            "All 3 actions from the lazy `for` should be recorded on the render")
+        (doseq [action-id (keys rendered)]
+          (is (some? (actions/find-rendered-action app-state* tab-id nil render-version action-id))
+              (str "Action " action-id " should be findable on the render")))))))
 
 (deftest test-unwrap-body
   (testing "Strips [:body] wrapper with single child"
@@ -358,23 +350,18 @@
 
       ;; Do an initial render with 3 items
       (swap! app-state* assoc-in [:tabs tab-id :data :item-count] 3)
-      ;; Simulate what the renderer loop does: cleanup actions then render
-      (actions/cleanup-tab-actions! app-state* tab-id)
-      (render/render-tab app-state* session-id tab-id)
+      (let [v1            (:render-version (render/render-tab app-state* session-id tab-id))
+            count-actions (fn [v]
+                            (count (get-in @app-state* [:tabs tab-id :renders :page :versions v :actions])))]
 
-      (let [tab-actions (fn []
-                          (->> (:actions @app-state*)
-                               (filter (fn [[_k v]] (= (:tab-id v) tab-id)))
-                               count))]
-
-        (is (= 3 (tab-actions)) "Should have 3 actions after first render")
+        (is (= 3 (count-actions v1)) "Should have 3 actions after first render")
 
         ;; Shrink to 1 item and re-render
         (swap! app-state* assoc-in [:tabs tab-id :data :item-count] 1)
-        (actions/cleanup-tab-actions! app-state* tab-id)
-        (render/render-tab app-state* session-id tab-id)
-
-        (is (= 1 (tab-actions)) "Stale actions should be cleaned up, only 1 remaining"))
+        (let [v2 (:render-version (render/render-tab app-state* session-id tab-id))]
+          (is (= 1 (count-actions v2)) "New render should have only 1 action")
+          (actions/evict-renders-before! app-state* tab-id v2)
+          (is (= 0 (count-actions v1)) "Evicted render should drop its old actions")))
 
       (watch/remove-watchers! app-state* tab-id))))
 

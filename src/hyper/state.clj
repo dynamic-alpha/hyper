@@ -236,13 +236,11 @@
 (defn init-state
   "Create initial app state structure."
   []
-  {:global         {}
-   :sessions       {}
-   :tabs           {}
-   :actions        {}
-   :actions-by-tab {}
-   :router         nil
-   :routes         nil})
+  {:global   {}
+   :sessions {}
+   :tabs     {}
+   :router   nil
+   :routes   nil})
 
 (defn get-or-create-session!
   "Ensure session exists in app-state."

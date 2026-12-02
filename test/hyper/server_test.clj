@@ -791,18 +791,23 @@
                {:trigger-render! (fn [])
                 :stop!           #(swap! stopped conj tab-id)})
         (watch/setup-watchers! app-state* tab-id (fn []))
-        (actions/register-action! app-state* session-id tab-id
-                                  (fn [_] (println "action")) (str "a-" tab-id "-0")))
+        (actions/record-render! app-state* tab-id
+                                {:html    "<div>test</div>"
+                                 :actions {(str "a-" tab-id "-0")
+                                           (actions/action-entry session-id tab-id
+                                                                 (fn [_] (println "action")) nil)}}))
 
       ;; Verify resources exist
       (is (= 2 (count (:tabs @app-state*))))
-      (is (= 2 (count (:actions @app-state*))))
+      (is (some? (actions/find-rendered-action app-state* tab-id-1 nil nil (str "a-" tab-id-1 "-0"))))
+      (is (some? (actions/find-rendered-action app-state* tab-id-2 nil nil (str "a-" tab-id-2 "-0"))))
 
       ;; Stop — should clean up everything
       (server/stop! stop-fn)
 
       (is (empty? (:tabs @app-state*)) "All tabs should be cleaned up")
-      (is (empty? (:actions @app-state*)) "All actions should be cleaned up")
+      (is (nil? (actions/find-rendered-action app-state* tab-id-1 nil nil (str "a-" tab-id-1 "-0")))
+          "All actions should be cleaned up")
       (is (= #{tab-id-1 tab-id-2} @stopped) "All renderer stop! fns should be called"))))
 
 (deftest test-create-handler-with-var-routes

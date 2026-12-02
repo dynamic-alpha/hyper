@@ -317,7 +317,6 @@
     (server/reap-disconnected-tabs! app* (+ (get-in @app* [:tabs "T" :disconnected-at]) grace-ms))
     (is (not (contains? (:tabs @app*) "T")))
     (is (not (contains? (.getWatches app*) :render-T)) "with its watchers")
-    (is (not (contains? (:actions-by-tab @app*) "T")) "and actions")
     (is (not (contains? (:sessions @app*) session-id)) "and its session, as its last tab")))
 
 (deftest test-a-stream-attaching-to-a-tab-being-reaped-ends

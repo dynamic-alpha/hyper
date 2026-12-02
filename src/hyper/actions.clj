@@ -2,8 +2,7 @@
   "Action handling for hyper applications.
 
    Actions are server-side functions triggered by client interactions."
-  (:require [clojure.set]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [compact-uuids.core :as uuid]
             [hyper.context :as context]
             [hyper.datastar :as datastar]
@@ -65,20 +64,19 @@
     (:upload-ref opts) (assoc :upload-ref (:upload-ref opts))))
 
 (defn record-rendered-action!
-  "Record `action-id` and `action-data` into the active render's accumulators,
+  "Record `action-id` and `action-data` into the active render's accumulator,
    if any."
   [action-id action-data]
-  (when-let [acc context/*registered-action-ids*]
-    (swap! acc conj action-id))
   (when-let [acc context/*rendered-actions*]
     (swap! acc assoc action-id action-data)))
 
 (defn register-action!
-  "Register an action function and return its ID.
-   Stores in app-state under [:actions action-id].
+  "Record an action function in the active render's `*rendered-actions*`
+   accumulator and return its ID.  Actions are stored per render version by
+   `record-render!` (never in a global map on `app-state*`).
 
    When action-id is provided it is used as-is (deterministic actions).
-   When omitted a random UUID is generated (legacy / dynamic actions).
+   When omitted a random UUID is generated.
 
    opts may include:
    - :as         — a human-readable name for the action, useful for testing
@@ -89,14 +87,8 @@
                      nil))
   ([app-state* session-id tab-id action-fn action-id]
    (register-action! app-state* session-id tab-id action-fn action-id nil))
-  ([app-state* session-id tab-id action-fn action-id opts]
-   (let [action-data (action-entry session-id tab-id action-fn opts)]
-     (swap! app-state* (fn [state]
-                         (-> state
-                             (assoc-in [:actions action-id] action-data)
-                             (update-in [:actions-by-tab tab-id]
-                                        (fnil conj #{}) action-id))))
-     (record-rendered-action! action-id action-data))
+  ([_app-state* session-id tab-id action-fn action-id opts]
+   (record-rendered-action! action-id (action-entry session-id tab-id action-fn opts))
    action-id))
 
 ;; ---------------------------------------------------------------------------
@@ -236,33 +228,3 @@
       (get-in renders [:page :versions (get-in renders [:page :version]) :actions action-id])
       (get-in renders (-> (if region [:regions region] [:page])
                           (into [:versions version :actions action-id]))))))
-
-(defn sweep-stale-tab-actions!
-  "Remove actions for a tab that were not re-registered during the last
-   render cycle.  `live-action-ids` is the set of IDs collected by
-   `*registered-action-ids*` during render.  Actions in that set are
-   kept; any other action belonging to this tab is removed.
-
-   This replaces the old cleanup-before-render pattern with a
-   cleanup-after-render approach that eliminates the window where
-   actions are missing."
-  [app-state* tab-id live-action-ids]
-  (swap! app-state* (fn [state]
-                      (let [all-tab-ids (get-in state [:actions-by-tab tab-id] #{})
-                            stale-ids   (clojure.set/difference all-tab-ids live-action-ids)]
-                        (if (seq stale-ids)
-                          (-> state
-                              (update :actions #(apply dissoc % stale-ids))
-                              (assoc-in [:actions-by-tab tab-id] live-action-ids))
-                          (assoc-in state [:actions-by-tab tab-id] live-action-ids)))))
-  nil)
-
-(defn cleanup-tab-actions!
-  "Remove all actions for a tab.  Used during tab disconnect."
-  [app-state* tab-id]
-  (swap! app-state* (fn [state]
-                      (let [action-ids (get-in state [:actions-by-tab tab-id])]
-                        (-> state
-                            (update :actions #(apply dissoc % action-ids))
-                            (update :actions-by-tab dissoc tab-id)))))
-  nil)

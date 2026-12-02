@@ -81,16 +81,15 @@
       :else nil)))
 
 (defn- build-actions-map
-  "Build the actions map for the test result. Actions with an :as name are
-   keyed by that name; others are keyed by their action-id."
-  [app-state* tab-id]
-  (let [action-ids (get-in @app-state* [:actions-by-tab tab-id])]
-    (reduce (fn [acc action-id]
-              (let [action-data (get-in @app-state* [:actions action-id])
-                    key         (or (:as action-data) action-id)]
-                (assoc acc key (select-keys action-data [:fn :as]))))
-            {}
-            action-ids)))
+  "Build the actions map for the test result from the actions rendered in this
+   pass.  Actions with an :as name are keyed by that name; others are keyed by
+   their action-id."
+  [rendered-actions]
+  (reduce-kv (fn [acc action-id action-data]
+               (assoc acc (or (:as action-data) action-id)
+                      (select-keys action-data [:fn :as])))
+             {}
+             rendered-actions))
 
 (defn- collect-watches
   "Collect the external sources watched via h/watch! during render.
@@ -239,7 +238,7 @@
                 :title       nil
                 :url         (routes/route-url effective-router route)
                 :signals     signals
-                :actions     (build-actions-map app-state* tab-id)
+                :actions     (build-actions-map @context/*rendered-actions*)
                 :cursors     (cursors-snapshot app-state* session-id tab-id route)
                 :watches     (collect-watches app-state* tab-id)
                 :app-state   app-state*

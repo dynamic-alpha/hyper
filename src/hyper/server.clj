@@ -176,10 +176,9 @@
       (handle-ring-redirect render-result tab-id os br-out br-stream)
       ;; Normal render — assemble and send SSE payload
       (let [{:keys [title head-html body-html url
-                    declared-signals registered-action-ids
+                    declared-signals
                     registered-subview-ids render-version]} render-result]
-        ;; Sweep stale actions + render-scoped subviews (reactive regions)
-        (actions/sweep-stale-tab-actions! app-state* tab-id registered-action-ids)
+        ;; Sweep stale render-scoped subviews (reactive regions)
         (subview/sweep-stale! app-state* tab-id registered-subview-ids)
         ;; Catch-up wiring for subviews registered before this renderer existed
         ;; (mount-scoped h/watch! in the initial HTTP render's form-2 setup,
@@ -415,7 +414,6 @@
     (lifecycle/teardown-page-view! app-state* tab-id)
     (when-let [stop! (get-in @app-state* [:tabs tab-id :renderer :stop!])]
       (stop!))
-    (actions/cleanup-tab-actions! app-state* tab-id)
     (state/cleanup-tab! app-state* tab-id))
   nil)
 

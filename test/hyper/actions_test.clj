@@ -7,18 +7,19 @@
             [hyper.state :as state]))
 
 (deftest register-action-test
-  (testing "registers an action and returns ID"
+  (testing "records an action in *rendered-actions* and returns ID"
     (let [app-state* (atom (state/init-state))
           session-id "test-session-1"
           tab-id     "test_tab_1"
-          action-fn  (fn [] :executed)
-          action-id  (actions/register-action! app-state* session-id tab-id action-fn)]
-      (is (string? action-id))
-      (is (.startsWith action-id "act_"))
-      (is (contains? (:actions @app-state*) action-id))
-      (is (= session-id (get-in @app-state* [:actions action-id :session-id])))
-      (is (= tab-id (get-in @app-state* [:actions action-id :tab-id])))
-      (is (fn? (get-in @app-state* [:actions action-id :fn])))))
+          action-fn  (fn [] :executed)]
+      (binding [context/*rendered-actions* (atom {})]
+        (let [action-id (actions/register-action! app-state* session-id tab-id action-fn)]
+          (is (string? action-id))
+          (is (.startsWith action-id "act_"))
+          (is (contains? @context/*rendered-actions* action-id))
+          (is (= session-id (get-in @context/*rendered-actions* [action-id :session-id])))
+          (is (= tab-id (get-in @context/*rendered-actions* [action-id :tab-id])))
+          (is (fn? (get-in @context/*rendered-actions* [action-id :fn])))))))
 
   (testing "generates unique IDs"
     (let [app-state* (atom (state/init-state))
@@ -83,20 +84,4 @@
       (run-queued! app-state* v "a_tab1_1" {:value "test-value"})
       (is (= "test-value" @result)))))
 
-(deftest cleanup-tab-actions-test
-  (testing "removes all actions for a tab"
-    (let [app-state*  (atom (state/init-state))
-          tab-id      "test_tab_cleanup"
-          action-fn   (fn [_] :executed)
-          action-id-1 (actions/register-action! app-state* "sess1" tab-id action-fn)
-          action-id-2 (actions/register-action! app-state* "sess1" tab-id action-fn)
-          action-id-3 (actions/register-action! app-state* "sess1" "other_tab" action-fn)]
-      (is (contains? (:actions @app-state*) action-id-1))
-      (is (contains? (:actions @app-state*) action-id-2))
-      (is (contains? (:actions @app-state*) action-id-3))
-
-      (actions/cleanup-tab-actions! app-state* tab-id)
-
-      (is (not (contains? (:actions @app-state*) action-id-1)))
-      (is (not (contains? (:actions @app-state*) action-id-2)))
-      (is (contains? (:actions @app-state*) action-id-3))))) ;; Other tab's action remains
+;; Other tab's action remains

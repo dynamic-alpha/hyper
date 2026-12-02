@@ -22,10 +22,8 @@
       (is (map? state))
       (is (contains? state :sessions))
       (is (contains? state :tabs))
-      (is (contains? state :actions))
       (is (= {} (:sessions state)))
-      (is (= {} (:tabs state)))
-      (is (= {} (:actions state))))))
+      (is (= {} (:tabs state))))))
 
 (deftest cursor-scope-metadata-test
   (let [app-state* (atom (state/init-state))]

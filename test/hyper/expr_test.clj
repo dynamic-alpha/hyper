@@ -20,9 +20,10 @@
   "Evaluate body inside a minimal render context so `h/action` can register
    and produce its expression."
   [app-state* & body]
-  `(binding [context/*request*    {:hyper/session-id "s"         :hyper/tab-id "t"
-                                   :hyper/app-state  ~app-state* :hyper/router nil}
-             context/*action-idx* (atom 0)]
+  `(binding [context/*request*          {:hyper/session-id "s"         :hyper/tab-id "t"
+                                         :hyper/app-state  ~app-state* :hyper/router nil}
+             context/*action-idx*       (atom 0)
+             context/*rendered-actions* (atom {})]
      ~@body))
 
 (defn- new-tab []
@@ -240,11 +241,11 @@
                    (is (str/includes? out "?"))
                    (is (not (str/includes? out "action(")))))))
 
-  (testing "the embedded action is registered in tab state at render time"
+  (testing "the embedded action is registered in render state at render time"
     (let [app-state* (new-tab)]
       (rendering app-state*
-                 (str (h/expr (h/action (reset! (h/tab-cursor :q) 3)))))
-      (is (contains? (:actions @app-state*) "a_t_1")))))
+                 (str (h/expr (h/action (reset! (h/tab-cursor :q) 3))))
+                 (is (contains? @context/*rendered-actions* "a_t_1"))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Client-param vocabulary in expr ($value, $key, …)
