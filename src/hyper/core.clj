@@ -15,7 +15,6 @@
             [hyper.expr]
             [hyper.lifecycle :as lifecycle]
             [hyper.protocols :as protocols]
-            [hyper.reactive :as reactive]
             [hyper.render :as render]
             [hyper.routes :as routes]
             [hyper.server :as server]
@@ -438,7 +437,7 @@
            fallback-id#                              (str "r_" tab-id# "_" idx#)
            deps#                                     ~deps
            render-fn#                                (fn [] ~@body)]
-       (reactive/render-component app-state*# tab-id# ~(:key opts) fallback-id# deps# render-fn#))))
+       (subview/render-reactive! app-state*# tab-id# ~(:key opts) fallback-id# deps# render-fn#))))
 
 (defmacro async
   "Render-time data loading with a placeholder.  Spawns the `fetch` on a

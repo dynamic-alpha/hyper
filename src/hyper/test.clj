@@ -29,7 +29,6 @@
             [hyper.context :as context]
             [hyper.effects :as effects]
             [hyper.lifecycle :as lifecycle]
-            [hyper.reactive :as reactive]
             [hyper.render.error :as render.error]
             [hyper.routes :as routes]
             [hyper.state :as state]
@@ -232,7 +231,7 @@
                ;; Flush default-value inits from overlay to live atom
                (context/flush-overlay! app-state*)
                ;; Sweep stale subviews (reactive regions) — same as server.clj
-               (reactive/sweep-stale-components! app-state* tab-id subview-ids)
+               (subview/sweep-stale! app-state* tab-id subview-ids)
                {:body        body
                 :body-html   body-html
                 :title       nil

@@ -14,7 +14,6 @@
             [hyper.effects :as effects]
             [hyper.expr :as expr]
             [hyper.lifecycle :as lifecycle]
-            [hyper.reactive :as reactive]
             [hyper.render :as render]
             [hyper.render.error :as render.error]
             [hyper.render.queue :as rq]
@@ -117,7 +116,7 @@
    Returns true/nil on success, false when the connection is closed."
   [app-state* tab-id dirty-ids os br-out br-stream]
   (let [fragments (keep (fn [component-id]
-                          (reactive/partial-render app-state* tab-id component-id))
+                          (subview/partial-render app-state* tab-id component-id))
                         dirty-ids)]
     (when (seq fragments)
       (send-sse! os br-out br-stream
@@ -410,7 +409,7 @@
     ;; teardown-all-components! (-> subview/teardown-all!) tears down every
     ;; subview for the tab, including framework :tab watches and user/route
     ;; :mount watches.
-    (reactive/teardown-all-components! app-state* tab-id)
+    (subview/teardown-all! app-state* tab-id)
     (lifecycle/teardown-page-view! app-state* tab-id)
     (when-let [stop! (get-in @app-state* [:tabs tab-id :renderer :stop!])]
       (stop!))
