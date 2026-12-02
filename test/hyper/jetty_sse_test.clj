@@ -9,6 +9,7 @@
             [clojure.test :refer [deftest is testing]]
             [hyper.brotli :as br]
             [hyper.core :as h]
+            [hyper.signal :as signal]
             [hyper.state :as state])
   (:import [java.io ByteArrayOutputStream InputStream]
            [java.net CookieManager URI ServerSocket]
@@ -646,6 +647,57 @@
                                   #(str/includes? % "fold=:ready") 5000)]
                 (is (str/includes? t "fold=:ready")
                     "a synchronously-completing async must still stream its ready fragment")))
+            (finally
+              (stop))))
+        (finally
+          (h/stop! stop))))))
+
+(deftest sse-signal-write-skips-full-page-render
+  (testing "writing a plain h/signal sends datastar-patch-signals without re-rendering the page"
+    (let [port    (free-port)
+          app*    (atom (state/init-state))
+          renders (atom 0)
+          ext*    (atom 0)
+          handler (h/create-handler
+                    [["/" {:name :home
+                           :get  (fn [_]
+                                   (swap! renders inc)
+                                   (let [draft* (h/signal :draft "")]
+                                     [:div {:id "page"}
+                                      [:span "renders=" @renders]
+                                      (h/reactive {:key :counter} [ext*]
+                                                  [:span {:id "ext"} "ext=" @ext*])
+                                      [:button {:data-on:click (h/action (reset! draft* "cleared"))} "Clear"]]))}]]
+                    :app-state app*)
+          stop    (h/start! handler {:port port})
+          client  (cookie-client)
+          base    (str "http://localhost:" port)]
+      (try
+        (is (= 200 (.statusCode (GET client (str base "/?tab-id=T")
+                                  (HttpResponse$BodyHandlers/ofString)))))
+        (let [resp                (GET client (str base "/hyper/events?tab-id=T")
+                                    (HttpResponse$BodyHandlers/ofInputStream))
+              {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
+          (try
+            ;; Wait for initial SSE full render.
+            (let [t (wait-until text #(str/includes? % "ext=0") 5000)]
+              (is (str/includes? t "ext=0")))
+            (let [renders-before @renders]
+              ;; Write only to the tab's signal — should emit datastar-patch-signals with 0 full renders.
+              (swap! app* update-in [:tabs "T"] signal/write [:draft] "updated")
+              (let [t (wait-until text #(str/includes? % "\"draft\":\"updated\"") 5000)]
+                (is (str/includes? t "event: datastar-patch-signals"))
+                (is (str/includes? t "\"draft\":\"updated\""))
+                (is (= renders-before @renders) "plain signal write must not trigger a full page render"))
+
+              ;; Write both a signal and an external reactive atom — partial render + signal patch, still 0 full renders.
+              (swap! app* update-in [:tabs "T"] signal/write [:draft] "both")
+              (swap! ext* inc)
+              (let [t (wait-until text #(and (str/includes? % "ext=1")
+                                             (str/includes? % "\"draft\":\"both\"")) 5000)]
+                (is (str/includes? t "ext=1"))
+                (is (str/includes? t "\"draft\":\"both\""))
+                (is (= renders-before @renders) "partial render + signal patch must not upgrade to full render")))
             (finally
               (stop))))
         (finally

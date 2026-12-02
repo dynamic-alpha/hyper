@@ -39,6 +39,12 @@
   (.offer q {:type :partial :component-id component-id})
   nil)
 
+(defn enqueue-signal-patch!
+  "Signal that only signal patches need to be sent over SSE (no page render)."
+  [^LinkedBlockingQueue q]
+  (.offer q {:type :signal-patch})
+  nil)
+
 (defn enqueue-scripts!
   "Queue one or more scripts for SSE delivery to the client."
   [^LinkedBlockingQueue q scripts]
@@ -73,6 +79,7 @@
            shutdown false
            close    false
            full?    false
+           signal?  false
            ids      (transient #{})
            before   (transient [])
            scripts  (transient [])
@@ -80,21 +87,23 @@
       (if (< i n)
         (let [evt (.get buf i)]
           (case (:type evt)
-            :shutdown    (recur (inc i) true     close full? ids                             before scripts render?)
-            :close       (recur (inc i) shutdown true  full? ids                             before scripts render?)
-            :full-render (recur (inc i) shutdown close true  ids                             before scripts true)
-            :partial     (recur (inc i) shutdown close full? (conj! ids (:component-id evt)) before scripts true)
-            :script      (if render?
-                           (recur (inc i) shutdown close full? ids before (conj! scripts (:js evt)) render?)
-                           (recur (inc i) shutdown close full? ids (conj! before (:js evt)) scripts render?))
+            :shutdown     (recur (inc i) true     close full? signal? ids                             before scripts render?)
+            :close        (recur (inc i) shutdown true  full? signal? ids                             before scripts render?)
+            :full-render  (recur (inc i) shutdown close true  signal? ids                             before scripts true)
+            :signal-patch (recur (inc i) shutdown close full? true    ids                             before scripts render?)
+            :partial      (recur (inc i) shutdown close full? signal? (conj! ids (:component-id evt)) before scripts true)
+            :script       (if render?
+                            (recur (inc i) shutdown close full? signal? ids before (conj! scripts (:js evt)) render?)
+                            (recur (inc i) shutdown close full? signal? ids (conj! before (:js evt)) scripts render?))
             ;; Unknown event types are silently skipped
-            (recur (inc i) shutdown close full? ids before scripts render?)))
+            (recur (inc i) shutdown close full? signal? ids before scripts render?)))
         (let [before  (persistent! before)
               scripts (persistent! scripts)]
           {:idle?                 false
            :shutdown?             shutdown
            :close?                close
            :full-render?          full?
+           :signal-patch?         signal?
            :dirty-ids             (persistent! ids)
            :scripts-before-render (if render? before [])
            :scripts               (if render? scripts (into before scripts))})))))
@@ -129,6 +138,7 @@
         :shutdown?             false
         :close?                false
         :full-render?          false
+        :signal-patch?         false
         :dirty-ids             #{}
         :scripts-before-render []
         :scripts               []}

@@ -465,3 +465,27 @@
       (render/render-tab app-state* "s" "t")
       (is (empty? (subview/watched-sources app-state* "t"))
           "route-a watch torn down on navigation"))))
+
+(deftest test-signal-only-change-fires-signal-patch-not-full-render
+  (testing "updating only tab signals fires trigger-signal-patch! without trigger-render!"
+    (let [app-state* (atom (state/init-state))
+          tab-id     "test_tab_sig_only"
+          fulls      (atom 0)
+          sig-events (atom 0)]
+      (state/get-or-create-tab! app-state* "sess-sig" tab-id)
+      (watch/setup-watchers! app-state* tab-id
+                             #(swap! fulls inc)
+                             #(swap! sig-events inc))
+      ;; Changing :signals only -> signal patch, no full render
+      (swap! app-state* assoc-in [:tabs tab-id :signals :draft] "hi")
+      (is (= 0 @fulls))
+      (is (= 1 @sig-events))
+      ;; Bumping :signal-writes even when :signals value matches -> signal patch, no full render
+      (swap! app-state* assoc-in [:tabs tab-id :signal-writes [:draft]] 2)
+      (is (= 0 @fulls))
+      (is (= 2 @sig-events))
+      ;; Changing tab cursor data -> full render
+      (swap! app-state* assoc-in [:tabs tab-id :data :count] 1)
+      (is (= 1 @fulls))
+      (is (= 2 @sig-events))
+      (watch/remove-watchers! app-state* tab-id))))

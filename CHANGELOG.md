@@ -33,6 +33,11 @@
 
 ### Performance
 
+- Signal-only SSE patches - Writing to a plain `h/signal` now sends only a
+  `datastar-patch-signals` SSE event without triggering a full page re-render
+  (and coexists with partial `h/reactive` renders without upgrading them to a
+  full render).
+
 - Route index - The route-name index is compiled once into the router at
   `create-handler` time (and rebuilt when a routes Var changes) instead of
   constructing a new `reitit.core/router` on every `h/navigate` link and

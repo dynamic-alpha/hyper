@@ -96,6 +96,14 @@
     (when-let [q (get-in @app-state* [:tabs tab-id :renderer :render-queue])]
       (rq/enqueue-partial! q component-id))))
 
+(defn- tab-trigger-signal-patch!
+  "Return a stable zero-arg fn that enqueues a signal-patch event on whatever
+   renderer is currently attached to `tab-id` (no-op while detached)."
+  [app-state* tab-id]
+  (fn []
+    (when-let [q (get-in @app-state* [:tabs tab-id :renderer :render-queue])]
+      (rq/enqueue-signal-patch! q))))
+
 (defn- send-sse!
   "Compress (when br-stream is non-nil) and write an SSE payload to the response
    output stream, flushing so the client sees the event immediately.
@@ -278,7 +286,7 @@
           ;; Main render loop — tracks the last-sent signal snapshot so
           ;; we only emit datastar-patch-signals for actual changes.
           (loop [last-sent-signals nil]
-            (let [{:keys [idle? shutdown? close? full-render? dirty-ids
+            (let [{:keys [idle? shutdown? close? full-render? signal-patch? dirty-ids
                           scripts-before-render scripts]}
                   (if heartbeat-ms
                     (rq/drain! render-queue heartbeat-ms)
@@ -319,11 +327,21 @@
                                                    (not= current-signals known-signals))
                                           (signal/changed-signals known-signals current-signals))
                       sent?             (try
-                                          (if (and (seq dirty-ids)
-                                                   (not full-render?)
-                                                   (not (seq sig-patches)))
-                                            (handle-partial-render app-state* tab-id dirty-ids
-                                                                   os br-out br-stream)
+                                          (cond
+                                            (and (seq dirty-ids) (not full-render?))
+                                            (let [ok? (handle-partial-render app-state* tab-id dirty-ids
+                                                                             os br-out br-stream)]
+                                              (if (and (not (false? ok?)) (seq sig-patches))
+                                                (send-sse! os br-out br-stream
+                                                           (signal/format-patch-signals-event sig-patches))
+                                                ok?))
+
+                                            (and signal-patch? (not full-render?) (empty? dirty-ids))
+                                            (when (seq sig-patches)
+                                              (send-sse! os br-out br-stream
+                                                         (signal/format-patch-signals-event sig-patches)))
+
+                                            :else
                                             (handle-full-render app-state*
                                                                 (get-in @app-state* [:tabs tab-id :session-id] session-id)
                                                                 tab-id sig-patches
@@ -610,7 +628,8 @@
           ;; is attached later.
           (do
             (swap! app-state* assoc-in [:tabs tab-id :connection-initialized?] true)
-            (watch/setup-watchers! app-state* tab-id trigger-render!)
+            (watch/setup-watchers! app-state* tab-id trigger-render!
+                                   (tab-trigger-signal-patch! app-state* tab-id))
             ;; Framework watches as :tab-scoped subviews — set up once at connect,
             ;; survive navigation, torn down on full disconnect:
             ;; - routes/head Vars: re-defs trigger re-renders for all tabs
