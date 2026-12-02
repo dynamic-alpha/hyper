@@ -373,26 +373,33 @@
                    head        (resolve-full-head app-state* req)
                    declared    @context/*declared-signals*
                    subview-ids @context/*registered-subview-ids*
-                   page-paths  @context/*page-cursor-paths*]
+                   pending-svs @context/*pending-subviews*
+                   page-paths  @context/*page-cursor-paths*
+                   render-info {:html    body-html
+                                :actions @context/*rendered-actions*}]
                ;; Flush default-value inits and any other cursor writes
-               ;; from the overlay to the live atom in a single swap, and
-               ;; record the page-level cursor paths read by this render.
+               ;; from the overlay to the live atom, then commit subviews,
+               ;; page cursor paths, and render actions in a single swap.
                (context/flush-overlay! app-state*)
-               (swap! app-state*
-                      (fn [state]
-                        (if (contains? (:tabs state) tab-id)
-                          (assoc-in state [:tabs tab-id :page-cursor-paths] page-paths)
-                          state)))
-               {:title                  title
-                :head-html              (some-> head c/html)
-                :body-html              body-html
-                :url                    url
-                :declared-signals       declared
-                :registered-subview-ids subview-ids
-                :render-version         (actions/record-render!
-                                          app-state* tab-id
-                                          {:html    body-html
-                                           :actions @context/*rendered-actions*})})))
+               (let [state (swap! app-state*
+                                  (fn [state]
+                                    (if (contains? (:tabs state) tab-id)
+                                      (update-in state [:tabs tab-id]
+                                                 (fn [tab]
+                                                   (-> tab
+                                                       (cond-> (seq pending-svs)
+                                                         (update :subviews merge pending-svs))
+                                                       (assoc :page-cursor-paths page-paths)
+                                                       (update :renders actions/record-render-in render-info))))
+                                      state)))]
+                 (subview/wire-subviews! app-state* tab-id (keys pending-svs))
+                 {:title                  title
+                  :head-html              (some-> head c/html)
+                  :body-html              body-html
+                  :url                    url
+                  :declared-signals       declared
+                  :registered-subview-ids subview-ids
+                  :render-version         (get-in state [:tabs tab-id :renders :page :version])}))))
          (finally
            (pop-thread-bindings)))))))
 

@@ -33,6 +33,12 @@
 
 ### Performance
 
+- Single-commit full renders & nested partial dedup - Full renders now batch
+  all `h/reactive` / `h/async` subview registrations, page cursor paths, and
+  recorded render actions into a single `app-state*` swap (avoiding $O(R)$
+  cross-tab watcher wakeups per render), and partial renders skip inner dirty
+  regions whose enclosing region is already dirty in the same batch.
+
 - Per-path cursor tracking - `render-tab` now tracks which `tab-cursor`,
   `session-cursor`, and `global-cursor` paths are dereferenced outside of
   enclosing `h/reactive` / `h/async` `:deps`. Mutating a cursor used only as

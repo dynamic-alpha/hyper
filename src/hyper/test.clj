@@ -224,12 +224,15 @@
              (let [declared    @context/*declared-signals*
                    body-html   (c/html body)
                    subview-ids @context/*registered-subview-ids*
+                   pending-svs @context/*pending-subviews*
                    signals     (reduce (fn [acc {:keys [path] :as entry}]
                                          (assoc acc path (dissoc entry :path)))
                                        {}
                                        declared)]
                ;; Flush default-value inits from overlay to live atom
                (context/flush-overlay! app-state*)
+               (when (seq pending-svs)
+                 (swap! app-state* update-in [:tabs tab-id :subviews] merge pending-svs))
                ;; Sweep stale subviews (reactive regions) — same as server.clj
                (subview/sweep-stale! app-state* tab-id subview-ids)
                {:body        body

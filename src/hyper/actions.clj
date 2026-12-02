@@ -161,6 +161,32 @@
              (update-in state [:tabs tab-id :renders] f)
              state))))
 
+(defn record-render-in
+  "Pure transform on a tab's `:renders` map: store the `actions` a render
+   registered under its version.  Used both by `record-render!` and by
+   `render-tab`'s single atomic commit."
+  [renders {:keys [region html actions]}]
+  (let [k                                          (if region [:regions region] [:page])
+        {last-html :html last-v :version :as view} (get-in renders k)
+        page-v                                     (get-in renders [:page :version] 0)
+        last-version                               (:last-version renders 0)
+        same?                                      (and (= html last-html)
+                                                        (contains? (:versions view) last-v)
+                                                        (or (nil? region) (< page-v last-v)))
+        v                                          (if same? last-v (inc last-version))
+        renders                                    (-> renders
+                                                       (assoc :last-version (max v last-version))
+                                                       (assoc-in k (-> view
+                                                                       (assoc :html html :version v)
+                                                                       (assoc-in [:versions v :actions] actions)
+                                                                       trim-versions)))]
+    (if region
+      renders
+      ;; A region's render is only ever shown on top of an older page render,
+      ;; so once every page render before it is gone no click can name it.
+      ;; This bounds what a tab that never reports its page version keeps.
+      (drop-renders-before renders (apply min (keys (get-in renders [:page :versions])))))))
+
 (defn record-render!
   "Store the `actions` a render registered under its version and return the
    version.  A render of the page (`region` nil) keeps the version of the
@@ -169,31 +195,9 @@
    that version is newer than the page's.  Otherwise it gets a new version.
    A render of the page also drops the region renders made before the oldest
    page render still kept."
-  [app-state* tab-id {:keys [region html actions]}]
+  [app-state* tab-id {:keys [region] :as render-info}]
   (let [k     (if region [:regions region] [:page])
-        state (update-renders
-                app-state* tab-id
-                (fn [renders]
-                  (let [{last-html :html last-v :version :as view} (get-in renders k)
-                        page-v                                     (get-in renders [:page :version] 0)
-                        last-version                               (:last-version renders 0)
-                        same?                                      (and (= html last-html)
-                                                                        (contains? (:versions view) last-v)
-                                                                        (or (nil? region) (< page-v last-v)))
-                        v                                          (if same? last-v (inc last-version))
-                        renders                                    (-> renders
-                                                                       (assoc :last-version (max v last-version))
-                                                                       (assoc-in k (-> view
-                                                                                       (assoc :html html :version v)
-                                                                                       (assoc-in [:versions v :actions] actions)
-                                                                                       trim-versions)))]
-                    (if region
-                      renders
-                      ;; A region's render is only ever shown on top of an
-                      ;; older page render, so once every page render before
-                      ;; it is gone no click can name it.  This bounds what a
-                      ;; tab that never reports its page version keeps.
-                      (drop-renders-before renders (apply min (keys (get-in renders [:page :versions]))))))))]
+        state (update-renders app-state* tab-id #(record-render-in % render-info))]
     (get-in state (into [:tabs tab-id :renders] (conj k :version)))))
 
 (defn evict-renders-before!

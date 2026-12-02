@@ -126,7 +126,8 @@
 
 (defn- store-slot!
   [app-state* tab-id slot m]
-  (swap! app-state* assoc-in (into [:tabs tab-id] (slot-path slot)) m)
+  (when (not= m (get-slot app-state* tab-id slot))
+    (swap! app-state* assoc-in (into [:tabs tab-id] (slot-path slot)) m))
   nil)
 
 (defn- unmount-slot!

@@ -472,3 +472,49 @@
       (is (zero? @(.-disposed* kept)))
       (is (= [kept-id] (changes-redraw partials #(reset! (.-value* kept) 1))))
       (is (str/includes? (subview/partial-render app* "T" kept-id) "kept1")))))
+
+(deftest test-dedup-dirty-ids-drops-nested-regions
+  (testing "an inner dirty region is omitted when an enclosing outer region is also dirty"
+    (let [outer* (atom "a")
+          inner* (atom 1)
+          sib*   (atom "s")
+          app*   (atom (state/init-state))
+          page   (fn [_]
+                   [:div
+                    (h/reactive {:key :outer} [outer*]
+                                [:div @outer*
+                                 (h/reactive {:key :inner} [inner*] [:span @inner*])])
+                    (h/reactive {:key :sib} [sib*] [:span @sib*])])]
+      (state/get-or-create-tab! app* "S" "T")
+      (render/register-render-fn! app* "T" page)
+      (render/render-tab app* "S" "T")
+      (let [sids     (keys (get-in @app* [:tabs "T" :subviews]))
+            inner-id (some #(when (and (not= % "r_T_outer")
+                                       (str/ends-with? % "_inner"))
+                              %)
+                           sids)]
+        (is (some? inner-id))
+        (is (= #{"r_T_outer" "r_T_sib"}
+               (set (subview/dedup-dirty-ids app* "T" #{"r_T_outer" inner-id "r_T_sib"}))))
+        (is (= #{inner-id "r_T_sib"}
+               (set (subview/dedup-dirty-ids app* "T" #{inner-id "r_T_sib"}))))))))
+
+(deftest test-render-tab-commits-subviews-in-single-swap
+  (testing "a full render with multiple h/reactive regions commits to app-state* once"
+    (let [app*  (atom (state/init-state))
+          swaps (atom 0)
+          page  (fn [_]
+                  [:div
+                   (for [i (range 5)]
+                     (let [c* (h/tab-cursor [:item i] i)]
+                       (h/reactive {:key [:item i]} [c*] [:span @c*])))])]
+      (state/get-or-create-tab! app* "S" "T")
+      (render/register-render-fn! app* "T" page)
+      ;; First render initializes cursor defaults; second render is steady-state.
+      (render/render-tab app* "S" "T")
+      (add-watch app* ::count-swaps (fn [_ _ _ _] (swap! swaps inc)))
+      (try
+        (render/render-tab app* "S" "T")
+        (is (= 1 @swaps) "steady-state full render should commit in a single swap! on app-state*")
+        (finally
+          (remove-watch app* ::count-swaps))))))

@@ -218,6 +218,11 @@
 ;; released, and any :unmount run.
 (def ^:dynamic *registered-subview-ids* nil)
 
+;; Map of {sid spec} for render-scoped subviews registered during a full
+;; render, committed to app-state* in a single swap at the end of render-tab.
+;; Bound to (atom {}) in render-bindings; nil during partial renders.
+(def ^:dynamic *pending-subviews* nil)
+
 ;; Render purity guard (see the full commentary near the guard fns below).
 ;; Defined here so the render-binding builders can reference it.
 (def ^:dynamic *render-guard* nil)
@@ -241,6 +246,7 @@
    #'*page-cursor-paths*      (atom #{})
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
+   #'*pending-subviews*       (atom {})
    #'*render-guard*           (make-guard (get @app-state* :render-guard :warn))
    #'*state-overlay*          {:state* (atom @app-state*)
                                :ops*   (atom [])

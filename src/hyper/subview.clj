@@ -198,8 +198,11 @@
   (let [spec (-> spec
                  (update :on-change #(or % :partial))
                  (update :scope #(or % :render)))]
-    (swap! app-state* assoc-in [:tabs tab-id :subviews sid] spec)
-    (wire-subview! app-state* tab-id sid)
+    (if (and context/*pending-subviews* (= :render (:scope spec)))
+      (swap! context/*pending-subviews* assoc sid spec)
+      (do
+        (swap! app-state* assoc-in [:tabs tab-id :subviews sid] spec)
+        (wire-subview! app-state* tab-id sid)))
     spec))
 
 (defn- run-region-body
@@ -278,6 +281,19 @@
         (recur (pop todo) seen)
         (recur (into (pop todo) (get-in subviews [id :nested-ids])) (conj seen id)))
       seen)))
+
+(defn dedup-dirty-ids
+  "Remove any region id from `dirty-ids` that is nested under another region
+   in `dirty-ids`, since re-rendering the outer region already re-renders it."
+  [app-state* tab-id dirty-ids]
+  (if (<= (count dirty-ids) 1)
+    dirty-ids
+    (let [subviews (get-in @app-state* [:tabs tab-id :subviews])
+          covered  (reduce (fn [acc sid]
+                             (into acc (drawn-under subviews sid)))
+                           #{}
+                           dirty-ids)]
+      (remove covered dirty-ids))))
 
 (defn partial-render
   "Re-render a single render-bearing subview and return the HTML string for a
@@ -502,6 +518,15 @@
             ;; race for a fetch that landed before the watch was attached.
             (when (and dep-vals (not= dep-vals (mapv deref deps)))
               (if (= on-change :full) (trigger-render!) (trigger-partial! sid)))))))))
+
+(defn wire-subviews!
+  "Wire dep watches for a batch of subview ids when an SSE renderer is
+   attached to `tab-id` (a no-op when detached)."
+  [app-state* tab-id sids]
+  (when (and (seq sids) (get-in @app-state* [:tabs tab-id :renderer]))
+    (doseq [sid sids]
+      (wire-subview! app-state* tab-id sid)))
+  nil)
 
 ;; ---------------------------------------------------------------------------
 ;; Worker subviews (h/spawn!)

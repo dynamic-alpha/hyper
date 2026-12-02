@@ -125,7 +125,7 @@
   [app-state* tab-id dirty-ids os br-out br-stream]
   (let [fragments (keep (fn [component-id]
                           (subview/partial-render app-state* tab-id component-id))
-                        dirty-ids)]
+                        (subview/dedup-dirty-ids app-state* tab-id dirty-ids))]
     (when (seq fragments)
       (send-sse! os br-out br-stream
                  (render/format-datastar-fragments fragments)))))
