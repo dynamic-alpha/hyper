@@ -213,6 +213,16 @@
         body       (binding [context/*region-path* path] (render-fn))]
     [body action-idx (when acc (clojure.set/difference @acc before))]))
 
+(defn- cursor-dep-paths
+  "Full paths of all `app-state*`-backed Cursors in `deps`."
+  [app-state* deps]
+  (into #{}
+        (keep (fn [d]
+                (when (and (instance? hyper.state.Cursor d)
+                           (identical? (.-parent-atom ^hyper.state.Cursor d) app-state*))
+                  (.-full-path ^hyper.state.Cursor d))))
+        deps))
+
 (defn render-reactive!
   "Render a render-bearing subview inline during a full page render.
 
@@ -228,25 +238,28 @@
    `:on-change` defaults to `:partial` — a dep change re-renders only this
    region."
   [app-state* tab-id key fallback-id deps render-fn]
-  (let [token                        (when (some? key) (key->token key))
-        explicit-id                  (when token (scoped-id "r_" tab-id token))
-        path                         (cond-> context/*region-path* token (conj token))
-        dep-vals                     (mapv deref deps)
-        [body action-idx nested-ids] (run-region-body path render-fn)
-        [id hiccup]                  (resolve-region-id explicit-id fallback-id nested-ids body)
-        html                         (c/html hiccup)]
-    (check-region-unique! tab-id id)
-    (register-subview! app-state* tab-id id
-                       {:render-fn   render-fn
-                        :deps        deps
-                        :dep-vals    dep-vals
-                        :cached-html html
-                        :html-id     id
-                        :region-path path
-                        :action-idx  action-idx
-                        :nested-ids  nested-ids
-                        :on-change   :partial})
-    hiccup))
+  (let [token     (when (some? key) (key->token key))
+        explicit  (when token (scoped-id "r_" tab-id token))
+        path      (cond-> context/*region-path* token (conj token))
+        dep-paths (into context/*region-dep-paths* (cursor-dep-paths app-state* deps))]
+    (binding [context/*region-dep-paths* dep-paths]
+      (let [dep-vals                     (mapv deref deps)
+            [body action-idx nested-ids] (run-region-body path render-fn)
+            [id hiccup]                  (resolve-region-id explicit fallback-id nested-ids body)
+            html                         (c/html hiccup)]
+        (check-region-unique! tab-id id)
+        (register-subview! app-state* tab-id id
+                           {:render-fn        render-fn
+                            :deps             deps
+                            :dep-vals         dep-vals
+                            :region-dep-paths dep-paths
+                            :cached-html      html
+                            :html-id          id
+                            :region-path      path
+                            :action-idx       action-idx
+                            :nested-ids       nested-ids
+                            :on-change        :partial})
+        hiccup))))
 
 ;; ---------------------------------------------------------------------------
 ;; Partial render (called from the renderer thread for targeted updates)
@@ -283,30 +296,37 @@
         (try
           (when-let [idx (:action-idx spec)]
             (reset! context/*action-idx* idx))
-          (let [body         (binding [context/*region-path* (:region-path spec [])]
-                               (render-fn))
-                drawn        @context/*registered-subview-ids*
-                [_id hiccup] (resolve-region-id sid sid drawn body)
-                sig-attrs    (signal/format-signal-attrs @context/*declared-signals*)
-                hiccup       (cond-> hiccup sig-attrs (merge-root-attrs sig-attrs))
-                html         (c/html hiccup)
-                version      (actions/record-render! app-state* tab-id
-                                                     {:region  sid
-                                                      :html    html
-                                                      :actions @context/*rendered-actions*})]
-            (swap! app-state* assoc-in [:tabs tab-id :subviews sid]
-                   (assoc spec
-                          :dep-vals    (mapv deref deps)
-                          :cached-html html
-                          :html-id     sid
-                          :nested-ids  drawn))
-            (doseq [id    (clojure.set/difference under drawn)
-                    :when (= :render (:scope (get-subview app-state* tab-id id)))]
-              (remove-subview! app-state* tab-id id))
-            ;; Action ids repeat across renders, so a click in the region
-            ;; names this render's version rather than the page's.
-            (cond->> html
-              version (with-render-version version)))
+          (binding [context/*region-path*      (:region-path spec [])
+                    context/*region-dep-paths* (:region-dep-paths spec #{})]
+            (let [body         (render-fn)
+                  drawn        @context/*registered-subview-ids*
+                  [_id hiccup] (resolve-region-id sid sid drawn body)
+                  sig-attrs    (signal/format-signal-attrs @context/*declared-signals*)
+                  hiccup       (cond-> hiccup sig-attrs (merge-root-attrs sig-attrs))
+                  html         (c/html hiccup)
+                  extra-paths  @context/*page-cursor-paths*
+                  version      (actions/record-render! app-state* tab-id
+                                                       {:region  sid
+                                                        :html    html
+                                                        :actions @context/*rendered-actions*})]
+              (swap! app-state*
+                     (fn [state]
+                       (cond-> (assoc-in state [:tabs tab-id :subviews sid]
+                                         (assoc spec
+                                                :dep-vals    (mapv deref deps)
+                                                :cached-html html
+                                                :html-id     sid
+                                                :nested-ids  drawn))
+                         (and (seq extra-paths)
+                              (some? (get-in state [:tabs tab-id :page-cursor-paths])))
+                         (update-in [:tabs tab-id :page-cursor-paths] into extra-paths))))
+              (doseq [id    (clojure.set/difference under drawn)
+                      :when (= :render (:scope (get-subview app-state* tab-id id)))]
+                (remove-subview! app-state* tab-id id))
+              ;; Action ids repeat across renders, so a click in the region
+              ;; names this render's version rather than the page's.
+              (cond->> html
+                version (with-render-version version))))
           (finally
             (pop-thread-bindings)))))))
 
@@ -644,43 +664,46 @@
    element (as with `reactive`), so the id can be injected.  Returns the
    hiccup."
   [app-state* tab-id session-id key fallback-id user-deps fetch-fn render-fn]
-  (let [token                        (when (some? key) (key->token key))
-        component-id                 (if token (scoped-id "async_" tab-id token) fallback-id)
-        path                         (cond-> context/*region-path* token (conj token))
-        store-path                   [:tabs tab-id :async component-id]
-        cell                         (coordinate-async! app-state* tab-id session-id
-                                                        store-path user-deps fetch-fn)
-        deps                         (into [cell] user-deps)
-        ;; Snapshot deps before rendering, and render against the snapshot, so
-        ;; the cached :dep-vals matches what the body shows.  A fetch that lands
-        ;; after this is then a genuine change the watch (or wiring) reacts to.
-        dep-vals                     (mapv deref deps)
-        [body action-idx nested-ids] (run-region-body path #(render-fn (first dep-vals)))
-        [id hiccup]                  (resolve-region-id component-id component-id nested-ids body)
-        html                         (c/html hiccup)
-        _                            (check-region-unique! tab-id id)
-        ;; The stored render-fn re-coordinates (so a partial re-render from a
-        ;; user-dep change still refetches) then renders the current status.
-        thunk                        (fn []
-                                       (let [cell (coordinate-async! app-state* tab-id session-id
-                                                                     store-path user-deps fetch-fn)]
-                                         (render-fn @cell)))]
-    (register-subview! app-state* tab-id component-id
-                       {:render-fn   thunk
-                        :deps        deps
-                        :dep-vals    dep-vals
-                        :cached-html html
-                        :html-id     id
-                        :region-path path
-                        :action-idx  action-idx
-                        :nested-ids  nested-ids
-                        :on-change   :partial
-                        :scope       :render
-                        :unmount     (fn [_]
-                                       (let [{:keys [^Thread thread]} (get-in @app-state* store-path)]
-                                         (when thread (.interrupt thread)))
-                                       (swap! app-state* update-in [:tabs tab-id :async] dissoc component-id))})
-    hiccup))
+  (let [token        (when (some? key) (key->token key))
+        component-id (if token (scoped-id "async_" tab-id token) fallback-id)
+        path         (cond-> context/*region-path* token (conj token))
+        dep-paths    (into context/*region-dep-paths* (cursor-dep-paths app-state* user-deps))
+        store-path   [:tabs tab-id :async component-id]]
+    (binding [context/*region-dep-paths* dep-paths]
+      (let [cell                         (coordinate-async! app-state* tab-id session-id
+                                                            store-path user-deps fetch-fn)
+            deps                         (into [cell] user-deps)
+            ;; Snapshot deps before rendering, and render against the snapshot, so
+            ;; the cached :dep-vals matches what the body shows.  A fetch that lands
+            ;; after this is then a genuine change the watch (or wiring) reacts to.
+            dep-vals                     (mapv deref deps)
+            [body action-idx nested-ids] (run-region-body path #(render-fn (first dep-vals)))
+            [id hiccup]                  (resolve-region-id component-id component-id nested-ids body)
+            html                         (c/html hiccup)
+            _                            (check-region-unique! tab-id id)
+            ;; The stored render-fn re-coordinates (so a partial re-render from a
+            ;; user-dep change still refetches) then renders the current status.
+            thunk                        (fn []
+                                           (let [cell (coordinate-async! app-state* tab-id session-id
+                                                                         store-path user-deps fetch-fn)]
+                                             (render-fn @cell)))]
+        (register-subview! app-state* tab-id component-id
+                           {:render-fn        thunk
+                            :deps             deps
+                            :dep-vals         dep-vals
+                            :region-dep-paths dep-paths
+                            :cached-html      html
+                            :html-id          id
+                            :region-path      path
+                            :action-idx       action-idx
+                            :nested-ids       nested-ids
+                            :on-change        :partial
+                            :scope            :render
+                            :unmount          (fn [_]
+                                                (let [{:keys [^Thread thread]} (get-in @app-state* store-path)]
+                                                  (when thread (.interrupt thread)))
+                                                (swap! app-state* update-in [:tabs tab-id :async] dissoc component-id))})
+        hiccup))))
 
 (defn watched-sources
   "The distinct external sources watched via mount-scoped, full-render

@@ -33,6 +33,13 @@
 
 ### Performance
 
+- Per-path cursor tracking - `render-tab` now tracks which `tab-cursor`,
+  `session-cursor`, and `global-cursor` paths are dereferenced outside of
+  enclosing `h/reactive` / `h/async` `:deps`. Mutating a cursor used only as
+  an `h/reactive` or `h/async` dep now triggers only a partial render of that
+  region (no full page re-render), and writing an unread cursor triggers no
+  render.
+
 - Signal-only SSE patches - Writing to a plain `h/signal` now sends only a
   `datastar-patch-signals` SSE event without triggering a full page re-render
   (and coexists with partial `h/reactive` renders without upgrading them to a

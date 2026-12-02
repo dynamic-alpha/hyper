@@ -1,0 +1,317 @@
+(ns hyper.cursor-tracking-test
+  "Tests for per-path cursor tracking in `watch/setup-watchers!`:
+   invariants that must never break (no stale renders), plus cases where
+   coarse blob diffing over-renders (h/reactive / h/async with Hyper cursors,
+   unread cursor writes)."
+  (:require [clojure.test :refer [deftest is testing]]
+            [hyper.core :as h]
+            [hyper.render :as render]
+            [hyper.server :as server]
+            [hyper.state :as state]
+            [hyper.subview :as subview]
+            [hyper.watch :as watch]))
+
+(defn- setup-tab
+  "Create a tab with `routes` (or a single page handler), wire watchers and
+   subviews, perform the initial render, and return a test harness map."
+  [page-or-routes & {:keys [head render-middleware]}]
+  (let [app*     (atom (state/init-state))
+        routes   (if (fn? page-or-routes)
+                   [["/" {:name :home :get page-or-routes}]]
+                   page-or-routes)
+        _        (h/create-handler routes
+                                   :app-state app*
+                                   :head head
+                                   :render-middleware render-middleware)
+        tab-id   "T"
+        sess-id  "S"
+        fulls    (atom 0)
+        partials (atom [])
+        trig!    #(swap! fulls inc)
+        part!    #(swap! partials conj %)
+        route-0  (let [[path data] (first (:routes @app*))]
+                   {:name (:name data) :path path :path-params {} :query-params {}})]
+    (state/get-or-create-tab! app* sess-id tab-id)
+    (state/set-tab-route! app* tab-id route-0)
+    (render/register-render-fn! app* tab-id (:get (second (first (:routes @app*)))))
+    (swap! app* assoc-in [:tabs tab-id :renderer]
+           {:trigger-render!  trig!
+            :trigger-partial! part!})
+    (watch/setup-watchers! app* tab-id trig! (fn []))
+    (let [rerender! (fn []
+                      (let [sid (get-in @app* [:tabs tab-id :session-id])
+                            res (render/render-tab app* sid tab-id)]
+                        (subview/sweep-stale! app* tab-id (:registered-subview-ids res))
+                        (subview/setup-new-watches! app* tab-id trig! part!)
+                        res))]
+      (rerender!)
+      (reset! fulls 0)
+      (reset! partials [])
+      {:app*      app*
+       :tab-id    tab-id
+       :sess-id   sess-id
+       :fulls     fulls
+       :partials  partials
+       :rerender! rerender!
+       :cleanup!  #(server/cleanup-tab! app* tab-id)})))
+
+;; ---------------------------------------------------------------------------
+;; Invariants: never miss a render for cursors the rendered output depends on
+;; ---------------------------------------------------------------------------
+
+(deftest invariant-untracked-cursor-in-reactive-triggers-full-render
+  (testing "a cursor read inside h/reactive without being in :deps still triggers a full render"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [mode*  (h/tab-cursor :mode :a)
+                    extra* (h/tab-cursor :extra "v1")]
+                [:div
+                 (h/reactive {:key :box} [mode*]
+                             [:p (name @mode*) " " @extra*])])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :extra] "v2")
+        (is (= 1 @fulls) "untracked cursor read inside h/reactive must trigger full render")
+        (finally (cleanup!)))))
+
+  (testing "an untracked cursor revealed only during a partial render triggers a full render on later writes"
+    (let [{:keys [app* tab-id fulls partials cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [mode*  (h/tab-cursor :mode :a)
+                    extra* (h/tab-cursor :extra "v1")]
+                [:div
+                 (h/reactive {:key :box} [mode*]
+                             (if (= @mode* :b)
+                               [:p "b:" @extra*]
+                               [:p "a"]))])))]
+      (try
+        ;; Flip mode* to :b and run ONLY a partial render of :box (not a full render).
+        (swap! app* assoc-in [:tabs tab-id :data :mode] :b)
+        (is (some #{"r_T_box"} @partials))
+        (reset! fulls 0)
+        (let [html (subview/partial-render app* tab-id "r_T_box")]
+          (is (some? html)))
+        ;; Now extra* was deref'd during the partial render — mutating it must trigger a full render.
+        (swap! app* assoc-in [:tabs tab-id :data :extra] "v2")
+        (is (= 1 @fulls) "untracked cursor revealed on partial render must trigger full render")
+        (finally (cleanup!))))))
+
+(deftest invariant-parent-and-child-path-overlaps
+  (testing "reading a parent cursor path triggers full render when a nested child path is written"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [user* (h/tab-cursor :user {:name "Alice"})]
+                [:p (:name @user*)])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :user :name] "Bob")
+        (is (= 1 @fulls))
+        (finally (cleanup!)))))
+
+  (testing "reading a child cursor path triggers full render when the parent map is replaced"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [name* (h/tab-cursor [:user :name] "Alice")]
+                [:p @name*])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :user] {:name "Bob"})
+        (is (= 1 @fulls))
+        (finally (cleanup!)))))
+
+  (testing "a cursor read both at page level and inside h/reactive still triggers a full render"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [n* (h/tab-cursor :n 0)]
+                [:div
+                 [:span "page=" @n*]
+                 (h/reactive {:key :box} [n*] [:span "box=" @n*])])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :n] 1)
+        (is (= 1 @fulls))
+        (finally (cleanup!))))))
+
+(deftest invariant-lazy-hiccup-title-head-and-middleware
+  (testing "cursor read inside lazy for triggers full render"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            (fn [_]
+              [:ul (for [i (range 2)]
+                     [:li i ":" @(h/tab-cursor :label "x")])]))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :label] "y")
+        (is (= 1 @fulls))
+        (finally (cleanup!)))))
+
+  (testing "cursor read inside route :title triggers full render"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            [["/" {:name  :home
+                   :title (fn [_] (str "Title: " @(h/tab-cursor :t "a")))
+                   :get   (fn [_] [:div "ok"])}]])]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :t] "b")
+        (is (= 1 @fulls))
+        (finally (cleanup!)))))
+
+  (testing "cursor read inside :head fn triggers full render"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab (fn [_] [:div "ok"])
+                     :head (fn [_] [:meta {:name "theme" :content @(h/tab-cursor :theme "light")}]))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :theme] "dark")
+        (is (= 1 @fulls))
+        (finally (cleanup!)))))
+
+  (testing "cursor read inside :render-middleware triggers full render"
+    (let [mw (fn [handler]
+               (fn [req]
+                 [:div {:data-role @(h/tab-cursor :role "guest")}
+                  (handler req)]))
+          {:keys [app* tab-id fulls cleanup!]}
+          (setup-tab (fn [_] [:p "body"]) :render-middleware [mw])]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :role] "admin")
+        (is (= 1 @fulls))
+        (finally (cleanup!))))))
+
+(deftest invariant-conditional-page-read
+  (testing "a cursor only read after a condition flips becomes tracked after re-render"
+    (let [{:keys [app* tab-id fulls rerender! cleanup!]}
+          (setup-tab
+            (fn [_]
+              [:div
+               (when @(h/tab-cursor :show? false)
+                 [:p @(h/tab-cursor :details "init")])]))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :show?] true)
+        (is (= 1 @fulls))
+        (rerender!)
+        (reset! fulls 0)
+        (swap! app* assoc-in [:tabs tab-id :data :details] "updated")
+        (is (= 1 @fulls))
+        (finally (cleanup!))))))
+
+(deftest invariant-session-rotation-tracks-new-session
+  (testing "session rotation triggers full render and tracks session cursors under the new session id"
+    (let [{:keys [app* sess-id fulls rerender! cleanup!]}
+          (setup-tab
+            (fn [_]
+              [:p "user=" @(h/session-cursor :user "alice")]))]
+      (try
+        (let [{:keys [new-id]} (server/rotate-session! app* sess-id)]
+          (is (= 1 @fulls) "rotating session must trigger full render")
+          (rerender!)
+          (reset! fulls 0)
+          (swap! app* assoc-in [:sessions new-id :data :user] "bob")
+          (is (= 1 @fulls) "writes to rotated session's cursor must trigger full render"))
+        (finally (cleanup!))))))
+
+(deftest invariant-unrendered-tab-fallback
+  (testing "a tab with setup-watchers! but no prior render-tab still triggers on cursor writes"
+    (let [app*  (atom (state/init-state))
+          fulls (atom 0)]
+      (state/get-or-create-tab! app* "S" "T")
+      (watch/setup-watchers! app* "T" #(swap! fulls inc))
+      (swap! app* assoc-in [:tabs "T" :data :x] 1)
+      (is (= 1 @fulls))
+      (watch/remove-watchers! app* "T"))))
+
+;; ---------------------------------------------------------------------------
+;; Per-path tracking: avoid redundant full renders
+;; ---------------------------------------------------------------------------
+
+(deftest reactive-with-hyper-cursors-triggers-partial-only
+  (testing "tab-cursor, session-cursor, and global-cursor deps in h/reactive trigger only partial renders"
+    (let [{:keys [app* tab-id sess-id fulls partials cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [t* (h/tab-cursor :t 0)
+                    s* (h/session-cursor :s 0)
+                    g* (h/global-cursor :g 0)]
+                [:div
+                 (h/reactive {:key :rt} [t*] [:span @t*])
+                 (h/reactive {:key :rs} [s*] [:span @s*])
+                 (h/reactive {:key :rg} [g*] [:span @g*])])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :t] 1)
+        (is (= 0 @fulls) "tab-cursor used only inside h/reactive should not trigger full render")
+        (is (= ["r_T_rt"] @partials))
+
+        (reset! partials [])
+        (swap! app* assoc-in [:sessions sess-id :data :s] 1)
+        (is (= 0 @fulls) "session-cursor used only inside h/reactive should not trigger full render")
+        (is (= ["r_T_rs"] @partials))
+
+        (reset! partials [])
+        (swap! app* assoc-in [:global :g] 1)
+        (is (= 0 @fulls) "global-cursor used only inside h/reactive should not trigger full render")
+        (is (= ["r_T_rg"] @partials))
+        (finally (cleanup!))))))
+
+(deftest nested-reactive-and-child-path-of-region-dep-trigger-partial-only
+  (testing "inner h/reactive reading outer h/reactive's cursor dep does not trigger full render"
+    (let [{:keys [app* tab-id fulls partials cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [outer* (h/tab-cursor :outer "a")
+                    inner* (h/tab-cursor :inner 0)]
+                (h/reactive {:key :outer} [outer*]
+                            [:div
+                             (h/reactive {:key :inner} [inner*]
+                                         [:span @outer* ":" @inner*])]))))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :outer] "b")
+        (is (= 0 @fulls) "outer* is covered by enclosing h/reactive")
+        (is (= ["r_T_outer"] @partials))
+        (finally (cleanup!)))))
+
+  (testing "reading a child path of a region's cursor dep does not trigger full render"
+    (let [{:keys [app* tab-id fulls partials cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [user* (h/tab-cursor :user {:name "Alice"})]
+                [:div
+                 (h/reactive {:key :profile} [user*]
+                             [:span @(h/tab-cursor [:user :name])])])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :user :name] "Bob")
+        (is (= 0 @fulls) "[:user :name] is covered by region dep [:user]")
+        (is (= ["r_T_profile"] @partials))
+        (finally (cleanup!))))))
+
+(deftest async-with-tab-cursor-dep-triggers-partial-only
+  (testing "mutating a tab-cursor used only as an h/async dep triggers only a partial render"
+    (let [{:keys [app* tab-id fulls partials cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [q* (h/tab-cursor :q "init")]
+                [:div
+                 (h/async {:key :search} [q*]
+                          (str "res:" @q*)
+                          {:keys [status result]}
+                          [:span (name status) ":" result])])))]
+      (try
+        ;; Let initial fetch settle.
+        (Thread/sleep 50)
+        (reset! fulls 0)
+        (reset! partials [])
+        (swap! app* assoc-in [:tabs tab-id :data :q] "next")
+        (is (= 0 @fulls) "tab-cursor used only as h/async dep should not trigger full render")
+        (is (some #{"async_T_search"} @partials))
+        (finally (cleanup!))))))
+
+(deftest unread-cursor-write-triggers-zero-full-renders
+  (testing "writing a cursor that nothing in the rendered page deref'd triggers no full render"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            (fn [_]
+              [:div "shown=" @(h/tab-cursor :shown 0)]))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :unread] "ignored")
+        (is (= 0 @fulls) "writing an unread tab cursor should not trigger a full render")
+        (swap! app* assoc-in [:tabs tab-id :data :shown] 1)
+        (is (= 1 @fulls) "writing a read tab cursor still triggers a full render")
+        (finally (cleanup!))))))

@@ -372,10 +372,17 @@
                    title       (routes/resolve-title title-spec req)
                    head        (resolve-full-head app-state* req)
                    declared    @context/*declared-signals*
-                   subview-ids @context/*registered-subview-ids*]
+                   subview-ids @context/*registered-subview-ids*
+                   page-paths  @context/*page-cursor-paths*]
                ;; Flush default-value inits and any other cursor writes
-               ;; from the overlay to the live atom in a single swap.
+               ;; from the overlay to the live atom in a single swap, and
+               ;; record the page-level cursor paths read by this render.
                (context/flush-overlay! app-state*)
+               (swap! app-state*
+                      (fn [state]
+                        (if (contains? (:tabs state) tab-id)
+                          (assoc-in state [:tabs tab-id :page-cursor-paths] page-paths)
+                          state)))
                {:title                  title
                 :head-html              (some-> head c/html)
                 :body-html              body-html

@@ -50,6 +50,37 @@
 ;; it was made on (see hyper.actions/record-render!).
 (def ^:dynamic *rendered-actions* nil)
 
+;; Set of app-state* cursor full-paths dereferenced outside of any enclosing
+;; reactive/async region's :deps during a render.  Bound to (atom #{}) in
+;; render-bindings and partial-render-bindings.
+(def ^:dynamic *page-cursor-paths* nil)
+
+;; Set of app-state* cursor full-paths declared in enclosing h/reactive or
+;; h/async :deps.  Reads at or under these paths are already handled by the
+;; enclosing region's partial render and need not subscribe the whole page.
+(def ^:dynamic *region-dep-paths* #{})
+
+(defn- path-covered?
+  "True when any path in `dep-paths` is a prefix of `path`."
+  [dep-paths path]
+  (let [n (count path)]
+    (boolean
+      (some (fn [dep]
+              (let [dn (count dep)]
+                (and (<= dn n)
+                     (= dep (subvec path 0 dn)))))
+            dep-paths))))
+
+(defn record-cursor-read!
+  "Record `full-path` in `*page-cursor-paths*` when rendering and reading a
+   cursor backed by the active request's `app-state*`, unless covered by an
+   enclosing region's `:deps`."
+  [parent-atom full-path]
+  (when-let [acc *page-cursor-paths*]
+    (when (and (identical? parent-atom (:hyper/app-state *request*))
+               (not (path-covered? *region-dep-paths* full-path)))
+      (swap! acc conj full-path))))
+
 ;; State overlay for cursor read/write indirection.
 ;;
 ;; When non-nil, a map with:
@@ -207,6 +238,8 @@
    #'*region-path*            []
    #'*declared-signals*       (atom [])
    #'*rendered-actions*       (atom {})
+   #'*page-cursor-paths*      (atom #{})
+   #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    #'*render-guard*           (make-guard (get @app-state* :render-guard :warn))
    #'*state-overlay*          {:state* (atom @app-state*)
@@ -222,6 +255,8 @@
    #'*region-path*            []
    #'*declared-signals*       (atom [])
    #'*rendered-actions*       (atom {})
+   #'*page-cursor-paths*      (atom #{})
+   #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    ;; Partial reactive renders have no setup phase — the body is a pure
    ;; render fn, so the guard is active immediately.

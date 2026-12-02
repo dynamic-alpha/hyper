@@ -43,11 +43,25 @@
 ;; App-state watcher (global / session / tab / route / signals paths)
 ;; ---------------------------------------------------------------------------
 
+(defn- any-path-changed?
+  [old-state new-state paths]
+  (boolean
+    (some (fn [p]
+            (not= (get-in old-state p) (get-in new-state p)))
+          paths)))
+
 (defn setup-watchers!
   "Setup a single watcher on app-state that triggers re-renders when
    global, session, tab, or route state changes for this tab, and triggers
    `trigger-signal-patch!` (defaulting to `trigger-render!`) when only the
    tab's signals changed.
+
+   When the tab has recorded `:page-cursor-paths` (from `render-tab`), only
+   changes to those page-level cursor paths trigger a full render — cursors
+   read exclusively inside `h/reactive` / `h/async` regions are handled by
+   their region watches, and unread cursors trigger nothing.  Before the first
+   render (`:page-cursor-paths` nil), falls back to diffing the coarse
+   `:global`, session `:data`, and tab `:data` maps.
 
    The session is the tab's current one: a session that gets a new id is
    followed, and re-renders the tab so its actions use the new id.
@@ -61,32 +75,41 @@
   ([app-state* tab-id trigger-render! trigger-signal-patch!]
    (let [watch-key         (keyword (str "render-" tab-id))
          global-path       [:global]
-         session           (fn [state]
-                             (let [session-id (get-in state [:tabs tab-id :session-id])]
-                               [session-id (get-in state [:sessions session-id :data])]))
+         session-id-path   [:tabs tab-id :session-id]
+         session-data      (fn [state]
+                             (let [sid (get-in state session-id-path)]
+                               (get-in state [:sessions sid :data])))
          tab-path          [:tabs tab-id :data]
          route-path        [:tabs tab-id :route]
          signals-path      [:tabs tab-id :signals]
-         signal-writes-key [:tabs tab-id :signal-writes]]
+         signal-writes-key [:tabs tab-id :signal-writes]
+         tracked-key       [:tabs tab-id :page-cursor-paths]]
      (add-watch app-state* watch-key
                 (fn [_k _r old-state new-state]
-                  (let [route-changed? (let [old-route (get-in old-state route-path)
-                                             new-route (get-in new-state route-path)]
-                                         (and new-route (not= old-route new-route)))
-                        full-changed?  (or route-changed?
-                                           (and (:router new-state)
-                                                (not (identical? (:router old-state)
-                                                                 (:router new-state))))
-                                           (not= (get-in old-state global-path)
-                                                 (get-in new-state global-path))
-                                           (not= (session old-state)
-                                                 (session new-state))
-                                           (not= (get-in old-state tab-path)
-                                                 (get-in new-state tab-path)))
-                        sig-changed?   (or (not= (get-in old-state signals-path)
-                                                 (get-in new-state signals-path))
-                                           (not= (get-in old-state signal-writes-key)
-                                                 (get-in new-state signal-writes-key)))]
+                  (let [route-changed?   (let [old-route (get-in old-state route-path)
+                                               new-route (get-in new-state route-path)]
+                                           (and new-route (not= old-route new-route)))
+                        session-rotated? (not= (get-in old-state session-id-path)
+                                               (get-in new-state session-id-path))
+                        tracked          (get-in old-state tracked-key)
+                        cursors-changed? (if (some? tracked)
+                                           (any-path-changed? old-state new-state tracked)
+                                           (or (not= (get-in old-state global-path)
+                                                     (get-in new-state global-path))
+                                               (not= (session-data old-state)
+                                                     (session-data new-state))
+                                               (not= (get-in old-state tab-path)
+                                                     (get-in new-state tab-path))))
+                        full-changed?    (or route-changed?
+                                             session-rotated?
+                                             (and (:router new-state)
+                                                  (not (identical? (:router old-state)
+                                                                   (:router new-state))))
+                                             cursors-changed?)
+                        sig-changed?     (or (not= (get-in old-state signals-path)
+                                                   (get-in new-state signals-path))
+                                             (not= (get-in old-state signal-writes-key)
+                                                   (get-in new-state signal-writes-key)))]
                     (cond
                       full-changed? (trigger-render!)
                       sig-changed?  (trigger-signal-patch!))))))

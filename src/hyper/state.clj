@@ -48,6 +48,7 @@
 (deftype Cursor [parent-atom full-path meta-data ^:volatile-mutable validator watches]
   clojure.lang.IRef
   (deref [_]
+    (context/record-cursor-read! parent-atom full-path)
     (if-let [{state* :state*} (context/current-overlay)]
       (get-in @state* full-path)
       (get-in @parent-atom full-path)))
