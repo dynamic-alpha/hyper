@@ -196,10 +196,7 @@
     (if *action-idx*
       ;; Render: keyed by call order (and mount owner for middleware), so
       ;; re-renders reuse the one worker.
-      (let [owner context/*mount-owner*
-            sid   (if (= :page owner)
-                    (str "s_" tab-id "_" (swap! *action-idx* inc))
-                    (str "s_" tab-id "_" (hash owner) "_" (swap! *action-idx* inc)))]
+      (let [sid (subview/mount-scoped-id "s_" tab-id (swap! *action-idx* inc))]
         (subview/spawn-worker! app-state* tab-id sid session-id worker-fn))
       ;; Outside a render (e.g. an action): every call is a new worker, and it
       ;; deregisters itself when done.

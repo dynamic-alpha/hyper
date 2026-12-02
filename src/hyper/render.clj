@@ -13,20 +13,6 @@
             [hyper.utils :as utils]
             [taoensso.telemere :as t]))
 
-(defn apply-render-middleware
-  "Wrap a render-fn with a middleware chain.
-
-   Middleware are functions of the form `(fn [handler] (fn [req] ...))`,
-   identical to Ring middleware.  The chain is a sequence of middleware
-   where earlier entries wrap outermost (execute first).
-
-   Returns the wrapped render-fn, or the original render-fn if the chain
-   is empty."
-  [render-fn middleware-chain]
-  (if (seq middleware-chain)
-    (reduce (fn [h mw] (mw h)) render-fn (reverse middleware-chain))
-    render-fn))
-
 (defn- resolve-render-middleware
   "Build the combined render middleware chain for a tab's current route.
 

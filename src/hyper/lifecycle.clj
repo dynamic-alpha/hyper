@@ -113,57 +113,50 @@
         (catch Throwable e
           (t/error! {:id :hyper.error/view-unmount} e))))))
 
-(defn- store-page-view!
-  [app-state* tab-id m]
-  (swap! app-state* assoc-in [:tabs tab-id :page-view] m)
+(defn- slot-path
+  "Path inside `[:tabs tab-id]` where a mount slot's view is stored."
+  [slot]
+  (if (= :page slot)
+    [:page-view]
+    [:mw-views (second slot)]))
+
+(defn- get-slot
+  [app-state* tab-id slot]
+  (get-in @app-state* (into [:tabs tab-id] (slot-path slot))))
+
+(defn- store-slot!
+  [app-state* tab-id slot m]
+  (swap! app-state* assoc-in (into [:tabs tab-id] (slot-path slot)) m)
   nil)
 
-(defn- store-mw-view!
-  [app-state* tab-id idx m]
-  (swap! app-state* assoc-in [:tabs tab-id :mw-views idx] m)
+(defn- unmount-slot!
+  "Run a slot's form-3 `:unmount`, tear down its mount-scoped subviews, and
+   remove it from app-state."
+  [app-state* tab-id slot]
+  (when-let [stored (get-slot app-state* tab-id slot)]
+    (run-unmount! stored)
+    (subview/teardown-mount-scoped! app-state* tab-id slot)
+    (let [p (slot-path slot)]
+      (swap! app-state* update-in (into [:tabs tab-id] (pop p)) dissoc (peek p))))
   nil)
 
-(defn- unmount-page-view!
-  "Unmount a tab's stored page-view (form-3 :unmount + :page mount-scoped
-   subviews) and remove it from app-state."
+(defn- mounted-slots
+  "Ordered vector of currently mounted slots for a tab, outermost to innermost
+   (`[:mw 0]`, `[:mw 1]`, ..., `:page`)."
   [app-state* tab-id]
-  (when-let [stored (get-in @app-state* [:tabs tab-id :page-view])]
-    (run-unmount! stored)
-    (subview/teardown-mount-scoped! app-state* tab-id :page)
-    (swap! app-state* update-in [:tabs tab-id] dissoc :page-view))
-  nil)
-
-(defn- unmount-mw-view!
-  "Unmount a tab's stored middleware view at `idx` (form-3 :unmount + its
-   mount-scoped subviews) and remove it from app-state."
-  [app-state* tab-id idx]
-  (when-let [stored (get-in @app-state* [:tabs tab-id :mw-views idx])]
-    (run-unmount! stored)
-    (subview/teardown-mount-scoped! app-state* tab-id (:owner stored))
-    (swap! app-state* update-in [:tabs tab-id :mw-views] dissoc idx))
-  nil)
+  (let [tab (get-in @app-state* [:tabs tab-id])]
+    (cond-> (mapv (fn [idx] [:mw idx]) (sort (keys (:mw-views tab))))
+      (:page-view tab) (conj :page))))
 
 (defn teardown-page-view!
   "Tear down a tab's page-view and mounted render-middleware views (running
    form-3 :unmount innermost-first) and remove them.  Called from cleanup-tab!
    on disconnect."
   [app-state* tab-id]
-  (when-let [stored (get-in @app-state* [:tabs tab-id :page-view])]
-    (run-unmount! stored))
-  (let [mw-views (get-in @app-state* [:tabs tab-id :mw-views])]
-    (doseq [idx (reverse (sort (keys mw-views)))]
-      (run-unmount! (get mw-views idx))))
+  (doseq [slot (reverse (mounted-slots app-state* tab-id))]
+    (run-unmount! (get-slot app-state* tab-id slot)))
   (swap! app-state* update-in [:tabs tab-id] dissoc :page-view :mw-views)
   nil)
-
-(defn- with-active-guard
-  "Run thunk `f` with `*render-guard*` in :active mode (same :level as the
-   ambient guard, or nil when no guard is bound)."
-  [f]
-  (if-let [level (some-> context/*render-guard* deref :level)]
-    (binding [context/*render-guard* (atom {:mode :active :level level :events []})]
-      (f))
-    (f)))
 
 (defn- resolve-layer!
   "Call `f` on `req` under a fresh deferred render guard, detect form-1/2/3,
@@ -173,11 +166,7 @@
    Form-1 effects are forwarded to the outer guard so they are flushed after
    the error boundary returns.  Form-2/3 render fns run under an active guard."
   [f req commit!]
-  (let [outer-guard context/*render-guard*
-        level       (some-> outer-guard deref :level)
-        local-guard (when level (context/make-guard level))
-        raw         (binding [context/*render-guard* local-guard]
-                      (f req))]
+  (let [[raw local-guard] (context/run-with-deferred-guard #(f req))]
     (cond
       (view? raw)
       (let [resource (run-mount raw)
@@ -186,48 +175,106 @@
                   :render-fn render'
                   :resource  resource
                   :unmount   (:unmount raw)})
-        (with-active-guard #(render' req)))
+        (context/with-active-guard #(render' req)))
 
       (fn? raw)
       (do
         (commit! {:form :form-2 :render-fn raw})
-        (with-active-guard #(raw req)))
+        (context/with-active-guard #(raw req)))
 
       :else
       (do
         (commit! {:form :form-1})
-        (when (and outer-guard local-guard)
-          (when-let [events (seq (:events @local-guard))]
-            (swap! outer-guard update :events into events)))
+        (context/forward-guard-events! local-guard)
         raw))))
 
-(defn- normalize-mw-specs
-  [mw-specs path-params]
-  (let [params (or path-params {})]
-    (vec (map-indexed
-           (fn [idx entry]
-             (let [{:keys [mw param-keys]} (if (map? entry) entry {:mw entry :param-keys #{}})
-                   mw-fn                   (if (var? mw) @mw mw)]
-               {:idx         idx
-                :mw-fn       mw-fn
-                :path-params (select-keys params param-keys)
-                :owner       [:mw idx]}))
-           mw-specs))))
+(defn- layer-specs
+  "Build the uniform outermost-to-innermost vector of mount layers
+   `[mw-0 ... mw-n page]` for this render."
+  [mw-specs handler path-params]
+  (let [params  (or path-params {})
+        handler (if (var? handler) @handler handler)
+        mws     (map-indexed
+                  (fn [idx entry]
+                    (let [{:keys [mw param-keys]} (if (map? entry) entry {:mw entry :param-keys #{}})
+                          mw-fn                   (if (var? mw) @mw mw)]
+                      {:slot        [:mw idx]
+                       :source-fn   mw-fn
+                       :path-params (select-keys params param-keys)
+                       :wrap        mw-fn}))
+                  mw-specs)]
+    (conj (vec mws)
+          {:slot        :page
+           :source-fn   handler
+           :path-params path-params
+           :wrap        (constantly handler)})))
 
-(defn- matching-mw-prefix
-  "Length of the outermost prefix of `specs` whose `[mw-fn path-params]`
-   matches `old-mw-views`."
-  [old-mw-views specs]
+(defn- matching-prefix
+  "Number of outermost mounted slots whose `[slot source-fn path-params]`
+   still match `layers`."
+  [app-state* tab-id old-slots layers]
   (loop [i 0]
-    (if (= i (count specs))
+    (if (or (= i (count old-slots)) (= i (count layers)))
       i
-      (let [{:keys [mw-fn path-params]} (nth specs i)
-            old                         (get old-mw-views i)]
-        (if (and old
-                 (identical? mw-fn (:source-fn old))
-                 (= path-params (:path-params old)))
+      (let [old-slot                             (nth old-slots i)
+            {:keys [slot source-fn path-params]} (nth layers i)
+            stored                               (when (= old-slot slot)
+                                                   (get-slot app-state* tab-id slot))]
+        (if (and stored
+                 (identical? source-fn (:source-fn stored))
+                 (= path-params (:path-params stored)))
           (recur (inc i))
           i)))))
+
+(defn- reuse-layer-fn
+  "Build the `(fn [req] ...)` for an already-mounted form-2/3 layer."
+  [reached* slot {:keys [render-fn next-fn*]} inner-fn]
+  (when next-fn*
+    (reset! next-fn* inner-fn))
+  (fn [r]
+    (vswap! reached* conj slot)
+    (binding [context/*mount-owner* slot]
+      (context/with-active-guard #(render-fn r)))))
+
+(defn- invoke-resolved-layer
+  "Invoke a layer that was already resolved earlier in the same render."
+  [{:keys [form render-fn next-fn*]} wrap inner-fn req]
+  (if (= :form-1 form)
+    (context/with-active-guard #((wrap inner-fn) req))
+    (do
+      (when next-fn* (reset! next-fn* inner-fn))
+      (context/with-active-guard #(render-fn req)))))
+
+(defn- resolve-layer-fn
+  "Build the `(fn [req] ...)` for a layer that has not yet mounted: resolves
+   form-1/2/3 on first call and caches the result for repeat calls within the
+   same render."
+  [app-state* tab-id reached* {:keys [slot source-fn path-params wrap]} inner-fn]
+  (let [resolved* (volatile! nil)]
+    (fn [r]
+      (vswap! reached* conj slot)
+      (binding [context/*mount-owner* slot]
+        (if-let [entry @resolved*]
+          (invoke-resolved-layer entry wrap inner-fn r)
+          (let [next-fn* (when inner-fn (atom inner-fn))
+                target   (wrap (when next-fn* (fn [r'] (@next-fn* r'))))]
+            (resolve-layer!
+              target r
+              (fn [view]
+                (let [entry (cond-> (assoc view
+                                           :source-fn   source-fn
+                                           :path-params path-params)
+                              next-fn* (assoc :next-fn* next-fn*))]
+                  (vreset! resolved* entry)
+                  (store-slot! app-state* tab-id slot entry))))))))))
+
+(defn- make-layer-fn
+  "Build the `(fn [req] ...)` for one mount layer wrapping `inner-fn` (nil for
+   the leaf page)."
+  [app-state* tab-id reached* layer stored inner-fn]
+  (if (and stored (not= :form-1 (:form stored)))
+    (reuse-layer-fn reached* (:slot layer) stored inner-fn)
+    (resolve-layer-fn app-state* tab-id reached* layer inner-fn)))
 
 (defn render-page
   "Resolve and render a page handler (and its `:render-middleware` chain)
@@ -261,98 +308,29 @@
      runs.  Query-param changes re-render in place.  form-1 re-runs its body
      every render."
   [app-state* tab-id handler req render-error-fn mw-specs]
-  (let [handler          (if (var? handler) @handler handler)
-        path-params      (get-in @app-state* [:tabs tab-id :route :path-params])
-        specs            (normalize-mw-specs mw-specs path-params)
-        old-mw-views     (get-in @app-state* [:tabs tab-id :mw-views] {})
-        old-page-view    (get-in @app-state* [:tabs tab-id :page-view])
-        keep-prefix      (matching-mw-prefix old-mw-views specs)
-        stale-mw-idxs    (->> (keys old-mw-views)
-                              (filter #(>= % keep-prefix))
-                              sort
-                              reverse)
-        outer-unchanged? (and (= keep-prefix (count specs))
-                              (empty? stale-mw-idxs))
-        same-page-mount? (and outer-unchanged?
-                              old-page-view
-                              (identical? handler (:source-fn old-page-view))
-                              (= path-params (:path-params old-page-view)))]
-    ;; Tear down superseded mounts innermost-first: page first, then stale
-    ;; middleware layers from innermost to outermost.
-    (when (and old-page-view (not same-page-mount?))
-      (unmount-page-view! app-state* tab-id))
-    (doseq [idx stale-mw-idxs]
-      (unmount-mw-view! app-state* tab-id idx))
+  (let [path-params (get-in @app-state* [:tabs tab-id :route :path-params])
+        layers      (layer-specs mw-specs handler path-params)
+        old-slots   (mounted-slots app-state* tab-id)
+        keep-n      (matching-prefix app-state* tab-id old-slots layers)
+        kept-slots  (subvec old-slots 0 keep-n)
+        kept-views  (into {} (map (fn [slot] [slot (get-slot app-state* tab-id slot)])) kept-slots)]
+    ;; Tear down superseded mounts innermost-first.
+    (doseq [slot (reverse (subvec old-slots keep-n))]
+      (unmount-slot! app-state* tab-id slot))
 
-    (let [reached-mws   (volatile! #{})
-          reached-page? (volatile! false)
-          resolved-page (volatile! nil)
-          resolved-mws  (volatile! {})
-          leaf-fn       (if (and same-page-mount? (not= :form-1 (:form old-page-view)))
-                          (fn [r]
-                            (vreset! reached-page? true)
-                            (binding [context/*mount-owner* :page]
-                              (with-active-guard #((:render-fn old-page-view) r))))
-                          (fn [r]
-                            (vreset! reached-page? true)
-                            (binding [context/*mount-owner* :page]
-                              (if-let [{:keys [form render-fn]} @resolved-page]
-                                (if (= :form-1 form)
-                                  (with-active-guard #(handler r))
-                                  (with-active-guard #(render-fn r)))
-                                (resolve-layer!
-                                  handler r
-                                  (fn [pv]
-                                    (vreset! resolved-page pv)
-                                    (store-page-view! app-state* tab-id
-                                                      (assoc pv
-                                                             :source-fn   handler
-                                                             :path-params path-params))))))))
-          outer-fn      (reduce
-                          (fn [inner-fn {:keys [idx mw-fn owner] mw-params :path-params}]
-                            (let [old (when (< idx keep-prefix) (get old-mw-views idx))]
-                              (if (and old (not= :form-1 (:form old)))
-                                (do
-                                  (reset! (:next-fn* old) inner-fn)
-                                  (fn [r]
-                                    (vswap! reached-mws conj idx)
-                                    (binding [context/*mount-owner* owner]
-                                      (with-active-guard #((:render-fn old) r)))))
-                                (fn [r]
-                                  (vswap! reached-mws conj idx)
-                                  (binding [context/*mount-owner* owner]
-                                    (if-let [{:keys [form render-fn next-fn*]} (get @resolved-mws idx)]
-                                      (if (= :form-1 form)
-                                        (with-active-guard #((mw-fn inner-fn) r))
-                                        (do
-                                          (reset! next-fn* inner-fn)
-                                          (with-active-guard #(render-fn r))))
-                                      (let [next-fn* (atom inner-fn)
-                                            wrapped  (mw-fn (fn [r'] (@next-fn* r')))]
-                                        (resolve-layer!
-                                          wrapped r
-                                          (fn [mv]
-                                            (let [mv (assoc mv
-                                                            :source-fn   mw-fn
-                                                            :path-params mw-params
-                                                            :next-fn*    next-fn*
-                                                            :owner       owner)]
-                                              (vswap! resolved-mws assoc idx mv)
-                                              (store-mw-view! app-state* tab-id idx mv)))))))))))
-                          leaf-fn
-                          (reverse specs))
-          body          (try
-                          (safe outer-fn render-error-fn req)
-                          (finally
-                            ;; If an outer middleware short-circuited (e.g. redirect)
-                            ;; or threw before reaching an inner mounted layer, tear
-                            ;; down those unreached mounts innermost-first.
-                            (when (and same-page-mount? (not @reached-page?))
-                              (unmount-page-view! app-state* tab-id))
-                            (doseq [idx   (reverse (range keep-prefix))
-                                    :when (not (contains? @reached-mws idx))]
-                              (unmount-mw-view! app-state* tab-id idx))))]
-      ;; Flush any form-1 effects collected during this render and activate the
-      ;; outer guard for lazy hiccup realization.
+    (let [reached* (volatile! #{})
+          outer-fn (reduce (fn [inner-fn layer]
+                             (make-layer-fn app-state* tab-id reached* layer
+                                            (get kept-views (:slot layer)) inner-fn))
+                           nil
+                           (reverse layers))
+          body     (try
+                     (safe outer-fn render-error-fn req)
+                     (finally
+                       ;; Tear down any previously-mounted layer that an outer
+                       ;; middleware short-circuited past or threw before reaching.
+                       (doseq [slot  (reverse kept-slots)
+                               :when (not (contains? @reached* slot))]
+                         (unmount-slot! app-state* tab-id slot))))]
       (context/guard-flush-and-activate!)
       body)))

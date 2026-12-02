@@ -14,38 +14,6 @@
 ;; render/apply-render-middleware
 ;; ---------------------------------------------------------------------------
 
-(deftest test-apply-render-middleware-empty
-  (testing "nil middleware returns the original fn"
-    (let [handler identity]
-      (is (identical? handler (render/apply-render-middleware handler nil)))))
-
-  (testing "empty seq returns the original fn"
-    (let [handler identity]
-      (is (identical? handler (render/apply-render-middleware handler []))))))
-
-(deftest test-apply-render-middleware-wraps
-  (testing "single middleware wraps the handler"
-    (let [handler (fn [_req] [:div "Hello"])
-          mw      (fn [h] (fn [req] [:div.wrapper (h req)]))
-          wrapped (render/apply-render-middleware handler [mw])]
-      (is (= [:div.wrapper [:div "Hello"]] (wrapped {})))))
-
-  (testing "multiple middleware compose in correct order"
-    ;; [mw-outer mw-inner] => mw-outer wraps outermost, mw-inner wraps innermost
-    (let [handler  (fn [_req] "core")
-          mw-outer (fn [h] (fn [req] (str "outer(" (h req) ")")))
-          mw-inner (fn [h] (fn [req] (str "inner(" (h req) ")")))
-          wrapped  (render/apply-render-middleware handler [mw-outer mw-inner])]
-      (is (= "outer(inner(core))" (wrapped {}))))))
-
-(deftest test-apply-render-middleware-short-circuit
-  (testing "middleware can short-circuit with Ring response"
-    (let [handler  (fn [_req] [:div "Should not reach"])
-          guard-mw (fn [_h] (fn [_req] {:status 302 :headers {"Location" "/login"} :body ""}))
-          wrapped  (render/apply-render-middleware handler [guard-mw])]
-      (is (= {:status 302 :headers {"Location" "/login"} :body ""}
-             (wrapped {}))))))
-
 ;; ---------------------------------------------------------------------------
 ;; Render middleware via test-page
 ;; ---------------------------------------------------------------------------

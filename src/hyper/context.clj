@@ -360,10 +360,25 @@
       (doseq [event events]
         (emit-guard-event! level event)))))
 
-(defn discard-effects-after!
-  "Drop the render-guard effects buffered after the first `n`, then emit the
-   remaining ones and activate the guard."
-  [n]
-  (when-let [g *render-guard*]
-    (swap! g update :events #(into [] (take n) %)))
-  (guard-flush-and-activate!))
+(defn with-active-guard
+  "Run thunk `f` with `*render-guard*` in :active mode (same :level as the
+   ambient guard, or unbound when no guard is active)."
+  [f]
+  (if-let [level (some-> *render-guard* deref :level)]
+    (binding [*render-guard* (atom {:mode :active :level level :events []})]
+      (f))
+    (f)))
+
+(defn run-with-deferred-guard
+  "Run thunk `f` under a fresh deferred render guard (same :level as the
+   ambient guard) and return `[result local-guard]`."
+  [f]
+  (let [local-guard (some-> *render-guard* deref :level make-guard)]
+    [(binding [*render-guard* local-guard] (f)) local-guard]))
+
+(defn forward-guard-events!
+  "Append any events buffered in `local-guard` onto the ambient `*render-guard*`."
+  [local-guard]
+  (when (and *render-guard* local-guard)
+    (when-let [events (seq (:events @local-guard))]
+      (swap! *render-guard* update :events into events))))

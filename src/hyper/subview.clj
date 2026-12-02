@@ -419,6 +419,15 @@
 ;; Single-subview wiring + introspection
 ;; ---------------------------------------------------------------------------
 
+(defn mount-scoped-id
+  "Build a subview id scoped to the active `*mount-owner*`, so a middleware's
+   watches/workers never collide with the leaf page's."
+  [prefix tab-id token]
+  (let [owner context/*mount-owner*]
+    (if (and owner (not= :page owner))
+      (str prefix tab-id "_" (hash owner) "_" token)
+      (str prefix tab-id "_" token))))
+
 (defn register-watch!
   "Register an external `source` as a full-render subview keyed by source
    identity (dedup), returning the subview id.  This is the shared primitive
@@ -437,8 +446,8 @@
    (register-watch! app-state* tab-id source :mount))
   ([app-state* tab-id source scope]
    (let [owner (when (= :mount scope) context/*mount-owner*)
-         sid   (if (and owner (not= :page owner))
-                 (str "w_" tab-id "_" (hash owner) "_" (System/identityHashCode source))
+         sid   (if owner
+                 (mount-scoped-id "w_" tab-id (System/identityHashCode source))
                  (str "w_" tab-id "_" (System/identityHashCode source)))]
      (register-subview! app-state* tab-id sid
                         (cond-> {:deps [source] :on-change :full :scope scope}
