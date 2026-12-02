@@ -20,6 +20,12 @@
 ;; partial re-render.
 (def ^:dynamic *region-path* [])
 
+;; Owner of mount-scoped subviews (h/watch!, h/spawn!) registered during
+;; setup/mount: `:page` for the leaf route handler, or `[:mw idx]` for a
+;; `:render-middleware` layer.  Allows remounting a leaf page without tearing
+;; down watches/workers owned by an enclosing middleware that stayed mounted.
+(def ^:dynamic *mount-owner* :page)
+
 ;; Datastar signal values the client sent with the action, during
 ;; action execution.  Bound to a keyword-keyed map by the action handler
 ;; so that Signal/deref can return the live client-side value.  nil

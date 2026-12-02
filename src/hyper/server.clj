@@ -1918,7 +1918,7 @@ action({
    The supplied default-handler renders the :not-found view when no route matches.
    Returns the compiled Ring handler (without outer middleware)."
   [user-routes app-state* page-wrapper system-routes default-handler]
-  (let [flat-routes    (-> user-routes reitit/router reitit/routes)
+  (let [flat-routes    (-> user-routes routes/annotate-render-middleware reitit/router reitit/routes)
         wrapped-routes (mapv (fn [[path route-data]]
                                (if (and (:get route-data) (not (:hyper/disabled? route-data)))
                                  [path (update route-data :get (fn [handler] (page-wrapper handler)))]

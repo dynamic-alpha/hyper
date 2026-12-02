@@ -392,15 +392,20 @@
       (remove-subview! app-state* tab-id sid))))
 
 (defn teardown-mount-scoped!
-  "Tear down all *mount-scoped* subviews for a tab (h/watch!, async workers).
-   Called when the page-view remounts (navigation / handler redefinition) — the
-   new mount re-registers whatever it still needs."
-  [app-state* tab-id]
-  (doseq [[sid sv] (get-in @app-state* [:tabs tab-id :subviews])
-          :when    (= :mount (:scope sv))]
-    (teardown-subview-watches! app-state* tab-id sid)
-    (run-unmount! sv)
-    (swap! app-state* update-in [:tabs tab-id :subviews] dissoc sid)))
+  "Tear down *mount-scoped* subviews for a tab (h/watch!, background workers).
+   When `owner` is given, only subviews belonging to that mount owner
+   (`:page` or a middleware slot) are torn down; otherwise all mount-scoped
+   subviews are torn down."
+  ([app-state* tab-id]
+   (teardown-mount-scoped! app-state* tab-id nil))
+  ([app-state* tab-id owner]
+   (doseq [[sid sv] (get-in @app-state* [:tabs tab-id :subviews])
+           :when    (and (= :mount (:scope sv))
+                         (or (nil? owner)
+                             (= owner (:owner sv :page))))]
+     (teardown-subview-watches! app-state* tab-id sid)
+     (run-unmount! sv)
+     (swap! app-state* update-in [:tabs tab-id :subviews] dissoc sid))))
 
 (defn teardown-all!
   "Remove all subviews for a tab.  Called on disconnect."
@@ -420,18 +425,24 @@
    behind every kind of external-source watch:
 
    - `:mount` scope (default) — user `h/watch!` and route-level `:watches`;
-     torn down on page-view remount (navigation) / disconnect.
+     torn down when its mount owner (the page or an enclosing middleware)
+     remounts or on tab disconnect.
    - `:tab` scope — framework watches (routes/head Vars, the component
      registry); set up once at SSE connect, torn down only on disconnect.
 
-   A source watched via several paths collapses to a single subview that
-   triggers a full re-render on change and is wired by `setup-new-watches!`."
+   A source watched via several paths collapses to a single subview (per mount
+   owner) that triggers a full re-render on change and is wired by
+   `setup-new-watches!`."
   ([app-state* tab-id source]
    (register-watch! app-state* tab-id source :mount))
   ([app-state* tab-id source scope]
-   (let [sid (str "w_" tab-id "_" (System/identityHashCode source))]
+   (let [owner (when (= :mount scope) context/*mount-owner*)
+         sid   (if (and owner (not= :page owner))
+                 (str "w_" tab-id "_" (hash owner) "_" (System/identityHashCode source))
+                 (str "w_" tab-id "_" (System/identityHashCode source)))]
      (register-subview! app-state* tab-id sid
-                        {:deps [source] :on-change :full :scope scope})
+                        (cond-> {:deps [source] :on-change :full :scope scope}
+                          owner (assoc :owner owner)))
      sid)))
 
 (defn wire-subview!
@@ -526,6 +537,7 @@
        (try
          (register-subview! app-state* tab-id sid
                             {:scope    :mount
+                             :owner    context/*mount-owner*
                              :resource thread
                              :unmount  (fn [^Thread t] (when t (.interrupt t)))})
          (finally

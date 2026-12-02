@@ -17,6 +17,15 @@
 
 ### Features
 
+- Render middleware lifecycle - `:render-middleware` functions now participate
+  in the same form-1 / form-2 / form-3 lifecycle ladder as page handlers.
+  Each middleware layer is mounted independently for the route prefix where it
+  was declared (or the whole tab for handler-level middleware), so its form-2
+  setup, form-3 `:mount`/`:unmount`, and mount-scoped `h/watch!`/`h/spawn!`
+  subscriptions stay alive across sibling route navigations and tear down when
+  its prefix path parameters change, when leaving its route group, or on tab
+  disconnect.
+
 - Brotli quality - `create-handler` takes `:brotli`, the compression quality
   for both page responses and the event stream:
   `(h/create-handler routes :brotli {:quality 6})`. The quality is from 0 to

@@ -3,6 +3,7 @@
             [clojure.test :refer [deftest is testing]]
             [hyper.core :as h]
             [hyper.lifecycle :as lifecycle]
+            [hyper.render :as render]
             [hyper.server :as server]
             [hyper.state :as state]
             [hyper.subview :as subview]
@@ -517,3 +518,236 @@
       (is (= 2 (warnings (fn [_req]
                            (reset! (h/tab-cursor :body 0) 1)
                            [:p "hi"])))))))
+
+;; ---------------------------------------------------------------------------
+;; Render middleware lifecycle (form-1 / form-2 / form-3, route-prefix scoped)
+;; ---------------------------------------------------------------------------
+
+(deftest render-middleware-form-2-and-form-3-lifecycle
+  (testing "form-2 middleware runs setup once and render on each render; setup effects are legal"
+    (let [setups (atom 0)
+          mw     (fn [handler]
+                   (fn [_req]
+                     (swap! setups inc)
+                     (reset! (h/tab-cursor :mw-init 0) 42)
+                     (fn [req]
+                       [:div.shell {:data-init @(h/tab-cursor :mw-init)}
+                        (handler req)])))
+          page   (fn [_req] [:p "body"])
+          app    (error-app)
+          r1     (ht/test-page page {:app-state app :render-middleware [mw]})
+          r2     (ht/test-page page {:app-state app :render-middleware [mw]})]
+      (is (= 1 @setups))
+      (is (= 42 (get-in r1 [:cursors :tab :mw-init])))
+      (is (= "<div class=\"shell\" data-init=\"42\"><p>body</p></div>"
+             (:body-html r1) (:body-html r2)))))
+
+  (testing "form-2 middleware render fn runs under the active render guard"
+    (let [mw   (fn [handler]
+                 (fn [_req]
+                   (fn [req]
+                     (reset! (h/tab-cursor :illegal 0) 1)
+                     (handler req))))
+          page (fn [_req] [:p "body"])
+          r    (ht/test-page page {:app-state (error-app) :render-middleware [mw]})]
+      (is (str/includes? (:body-html r) "Something went wrong"))))
+
+  (testing "form-3 middleware mounts once, threads resource, and unmounts on disconnect"
+    (let [events (atom [])
+          mw     (fn [handler]
+                   (fn [_req]
+                     (h/view
+                       {:mount   (fn [] (swap! events conj :mw-mount) :conn)
+                        :render  (fn [conn req] [:div.shell (name conn) (handler req)])
+                        :unmount (fn [conn] (swap! events conj [:mw-unmount conn]))})))
+          page   (fn [_req]
+                   (h/view
+                     {:mount   (fn [] (swap! events conj :page-mount) :pg)
+                      :render  (fn [pg _] [:p (name pg)])
+                      :unmount (fn [pg] (swap! events conj [:page-unmount pg]))}))
+          app    (atom (state/init-state))
+          r1     (ht/test-page page {:app-state app :render-middleware [mw]})
+          r2     (ht/test-page page {:app-state app :render-middleware [mw]})]
+      (is (= "<div class=\"shell\">conn<p>pg</p></div>" (:body-html r1) (:body-html r2)))
+      (is (= [:mw-mount :page-mount] @events))
+      (lifecycle/teardown-page-view! app "test-tab")
+      (is (= [:mw-mount :page-mount [:page-unmount :pg] [:mw-unmount :conn]] @events)
+          "teardown unmounts innermost-first (page before middleware)"))))
+
+(defn- nav-session
+  "Helper returning `[get-path! navigate! render! app*]` for a handler with
+   nested routes, keeping the session cookie across requests."
+  [routes & {:as opts}]
+  (let [app*    (or (:app-state opts) (atom (state/init-state)))
+        handler (apply h/create-handler routes :app-state app* (mapcat identity (dissoc opts :app-state)))
+        cookie  (atom nil)
+        call!   (fn [req]
+                  (let [resp (handler (cond-> req
+                                        @cookie (assoc-in [:headers "cookie"] @cookie)))]
+                    (when-let [sc (some #(re-find #"^hyper-session=[^;]+" %)
+                                        (get-in resp [:headers "Set-Cookie"]))]
+                      (reset! cookie sc))
+                    resp))]
+    {:app*      app*
+     :get!      (fn [uri]
+                  (call! {:request-method :get :uri uri :query-string "tab-id=T"}))
+     :navigate! (fn [path]
+                  (let [resp (call! {:request-method :post
+                                     :uri            "/hyper/navigate"
+                                     :query-string   (str "tab-id=T&path=" path)})]
+                    (assert (= 200 (:status resp)) (str "navigate failed: " resp))
+                    (render/render-tab app* (get-in @app* [:tabs "T" :session-id]) "T")))}))
+
+(deftest render-middleware-persists-across-sibling-navigations
+  (let [events                        (atom [])
+        shared-feed                   (atom 0)
+        page-feed                     (atom 0)
+        mw-worker-int                 (promise)
+        pg-worker-int                 (promise)
+        wrap-tenant                   (fn [handler]
+                                        (fn [req]
+                                          (let [tenant (get-in req [:hyper/route :path-params :tenant])]
+                                            (h/view
+                                              {:mount   (fn []
+                                                          (swap! events conj [:tenant-mount tenant])
+                                                          (h/watch! shared-feed)
+                                                          (h/spawn! (fn []
+                                                                      (try
+                                                                        (Thread/sleep 60000)
+                                                                        (catch InterruptedException _
+                                                                          (deliver mw-worker-int tenant)))))
+                                                          tenant)
+                                               :render  (fn [t req]
+                                                          [:div.shell {:data-tenant t
+                                                                       :data-active (name (get-in req [:hyper/route :name]))}
+                                                           (handler req)])
+                                               :unmount (fn [t]
+                                                          (swap! events conj [:tenant-unmount t]))}))))
+        tasks-page                    (fn [_req]
+                                        (h/view
+                                          {:mount   (fn []
+                                                      (swap! events conj :tasks-mount)
+                                                      (h/watch! shared-feed)
+                                                      (h/watch! page-feed)
+                                                      (h/spawn! (fn []
+                                                                  (try
+                                                                    (Thread/sleep 60000)
+                                                                    (catch InterruptedException _
+                                                                      (deliver pg-worker-int true)))))
+                                                      :tasks-res)
+                                           :render  (fn [_ _] [:main "tasks"])
+                                           :unmount (fn [_] (swap! events conj :tasks-unmount))}))
+        task-page                     (fn [req]
+                                        [:main (str "task-" (get-in req [:hyper/route :path-params :task-id]))])
+        settings-page                 (fn [_req]
+                                        [:main "settings"])
+        login-page                    (fn [_req]
+                                        [:main "login"])
+        routes                        [["/:tenant" {:render-middleware [wrap-tenant]}
+                                        ["/tasks"          {:name :tasks :get tasks-page}]
+                                        ["/tasks/:task-id" {:name :task :get task-page}]
+                                        ["/settings"       {:name :settings :get settings-page}]]
+                                       ["/login"           {:name :login :get login-page}]]
+        {:keys [app* get! navigate!]} (nav-session routes)]
+
+    (testing "initial load mounts tenant middleware and tasks page"
+      (let [resp (get! "/acme/tasks")]
+        (is (= 200 (:status resp)))
+        (is (str/includes? (:body resp) "data-tenant=\"acme\""))
+        (is (str/includes? (:body resp) "data-active=\"tasks\""))
+        (is (str/includes? (:body resp) "<main>tasks</main>"))
+        (is (= [[:tenant-mount "acme"] :tasks-mount] @events))))
+
+    (testing "navigating to a sibling route with an extra path param keeps tenant middleware mounted"
+      (let [res (navigate! "/acme/tasks/42")]
+        (is (str/includes? (:body-html res) "data-tenant=\"acme\""))
+        (is (str/includes? (:body-html res) "data-active=\"task\"")
+            "shell still re-renders declaratively with the new route")
+        (is (str/includes? (:body-html res) "<main>task-42</main>")
+            "mounted middleware delegates (handler req) to the new route")
+        (is (= [[:tenant-mount "acme"] :tasks-mount :tasks-unmount] @events)
+            "tasks page unmounted, tenant middleware stayed mounted")
+        (is (true? (deref pg-worker-int 1000 :timeout))
+            "page's worker was interrupted on page unmount")
+        (is (not (realized? mw-worker-int))
+            "tenant middleware's worker is still running")
+        (let [watched (set (subview/watched-sources app* "T"))]
+          (is (contains? watched shared-feed)
+              "tenant middleware's watch on shared-feed survived page unmount")
+          (is (not (contains? watched page-feed))
+              "page's own watch was torn down"))))
+
+    (testing "navigating to another sibling route still keeps tenant middleware mounted"
+      (let [res (navigate! "/acme/settings")]
+        (is (str/includes? (:body-html res) "data-active=\"settings\""))
+        (is (str/includes? (:body-html res) "<main>settings</main>"))
+        (is (= [[:tenant-mount "acme"] :tasks-mount :tasks-unmount] @events))))
+
+    (testing "changing the prefix path param (:tenant) remounts tenant middleware"
+      (let [res (navigate! "/globex/settings")]
+        (is (str/includes? (:body-html res) "data-tenant=\"globex\""))
+        (is (str/includes? (:body-html res) "<main>settings</main>"))
+        (is (= [[:tenant-mount "acme"]
+                :tasks-mount
+                :tasks-unmount
+                [:tenant-unmount "acme"]
+                [:tenant-mount "globex"]]
+               @events))
+        (is (= "acme" (deref mw-worker-int 1000 :timeout))
+            "old tenant middleware's worker was interrupted on remount")))
+
+    (testing "leaving the middleware's route group unmounts it"
+      (let [res (navigate! "/login")]
+        (is (str/includes? (:body-html res) "<main>login</main>"))
+        (is (= [[:tenant-mount "acme"]
+                :tasks-mount
+                :tasks-unmount
+                [:tenant-unmount "acme"]
+                [:tenant-mount "globex"]
+                [:tenant-unmount "globex"]]
+               @events))
+        (is (empty? (get-in @app* [:tabs "T" :mw-views])))))))
+
+(deftest nested-render-middleware-and-short-circuit
+  (testing "handler-level middleware stays mounted when route-level middleware remounts"
+    (let [events                        (atom [])
+          wrap-app                      (fn [handler]
+                                          (fn [_req]
+                                            (h/view {:mount   (fn [] (swap! events conj :app-mount) :app)
+                                                     :render  (fn [_ req] [:div.app (handler req)])
+                                                     :unmount (fn [_] (swap! events conj :app-unmount))})))
+          wrap-tenant                   (fn [handler]
+                                          (fn [req]
+                                            (let [t (get-in req [:hyper/route :path-params :tenant])]
+                                              (h/view {:mount   (fn [] (swap! events conj [:t-mount t]) t)
+                                                       :render  (fn [_ req] [:div.t (handler req)])
+                                                       :unmount (fn [v] (swap! events conj [:t-unmount v]))}))))
+          routes                        [["/:tenant" {:render-middleware [wrap-tenant]}
+                                          ["/home" {:name :home :get (fn [_] [:p "home"])}]]]
+          {:keys [app* get! navigate!]} (nav-session routes :render-middleware [wrap-app])]
+      (get! "/a/home")
+      (navigate! "/b/home")
+      (is (= [:app-mount [:t-mount "a"] [:t-unmount "a"] [:t-mount "b"]] @events))
+      (server/cleanup-tab! app* "T")
+      (is (= [:app-mount [:t-mount "a"] [:t-unmount "a"] [:t-mount "b"] [:t-unmount "b"] :app-unmount]
+             @events)
+          "disconnect unmounts innermost-first")))
+
+  (testing "short-circuiting outer middleware unmounts previously-mounted inner middleware and page"
+    (let [events (atom [])
+          inner  (fn [handler]
+                   (fn [_req]
+                     (h/view {:mount   (fn [] (swap! events conj :inner-mount) :i)
+                              :render  (fn [_ req] [:div (handler req)])
+                              :unmount (fn [_] (swap! events conj :inner-unmount))})))
+          page   (fn [_req]
+                   (h/view {:mount   (fn [] (swap! events conj :page-mount) :p)
+                            :render  (fn [_ _] [:p "ok"])
+                            :unmount (fn [_] (swap! events conj :page-unmount))}))
+          app    (atom (state/init-state))
+          opts   {:app-state app :render-middleware [require-user inner]}]
+      (ht/test-page page (assoc opts :cursors {:session {:user "alice"}}))
+      (is (= [:inner-mount :page-mount] @events))
+      (let [r (ht/test-page page (assoc opts :cursors {:session {:user nil}}))]
+        (is (= 302 (:status r)))
+        (is (= [:inner-mount :page-mount :page-unmount :inner-unmount] @events))))))

@@ -118,78 +118,125 @@
   (swap! app-state* assoc-in [:tabs tab-id :page-view] m)
   nil)
 
-(defn teardown-page-view!
-  "Tear down a tab's page-view (running a form-3 :unmount) and remove it.
-   Called from cleanup-tab! on disconnect."
+(defn- store-mw-view!
+  [app-state* tab-id idx m]
+  (swap! app-state* assoc-in [:tabs tab-id :mw-views idx] m)
+  nil)
+
+(defn- unmount-page-view!
+  "Unmount a tab's stored page-view (form-3 :unmount + :page mount-scoped
+   subviews) and remove it from app-state."
   [app-state* tab-id]
   (when-let [stored (get-in @app-state* [:tabs tab-id :page-view])]
     (run-unmount! stored)
+    (subview/teardown-mount-scoped! app-state* tab-id :page)
     (swap! app-state* update-in [:tabs tab-id] dissoc :page-view))
   nil)
 
-(defn- resolve-and-render!
-  "Render a page handler through the render middleware, resolving its form
-   (form-1/2/3) the first time the middleware calls it, and store the
-   resolved page-view.  The middleware's handler always returns hiccup or a
-   Ring response.  Stores no page-view when the middleware never calls the
-   handler."
-  [app-state* tab-id handler req render-error-fn wrap-mw]
-  (let [;; Stamped onto the stored page-view; the mount boundary compares it
-        ;; (see render-page).
-        path-params (get-in @app-state* [:tabs tab-id :route :path-params])
-        resolved    (volatile! nil)
-        resolving   (fn [r]
-                      (if-let [{:keys [form render-fn]} @resolved]
-                        (if (= :form-1 form) (handler r) (render-fn r))
-                        ;; Effects buffered so far are the middleware's own;
-                        ;; those buffered by the handler call are setup.
-                        (let [n   (count (some-> context/*render-guard* deref :events))
-                              raw (handler r)]
-                          (cond
-                            (view? raw)
-                            (let [resource (run-mount raw)
-                                  render'  (fn [r'] ((:render raw) resource r'))]
-                              (vreset! resolved {:form      :form-3
-                                                 :render-fn render'
-                                                 :resource  resource
-                                                 :unmount   (:unmount raw)})
-                              (context/discard-effects-after! n)
-                              (render' r))
+(defn- unmount-mw-view!
+  "Unmount a tab's stored middleware view at `idx` (form-3 :unmount + its
+   mount-scoped subviews) and remove it from app-state."
+  [app-state* tab-id idx]
+  (when-let [stored (get-in @app-state* [:tabs tab-id :mw-views idx])]
+    (run-unmount! stored)
+    (subview/teardown-mount-scoped! app-state* tab-id (:owner stored))
+    (swap! app-state* update-in [:tabs tab-id :mw-views] dissoc idx))
+  nil)
 
-                            (fn? raw)
-                            (do
-                              (vreset! resolved {:form :form-2 :render-fn raw})
-                              (context/discard-effects-after! n)
-                              (raw r))
+(defn teardown-page-view!
+  "Tear down a tab's page-view and mounted render-middleware views (running
+   form-3 :unmount innermost-first) and remove them.  Called from cleanup-tab!
+   on disconnect."
+  [app-state* tab-id]
+  (when-let [stored (get-in @app-state* [:tabs tab-id :page-view])]
+    (run-unmount! stored))
+  (let [mw-views (get-in @app-state* [:tabs tab-id :mw-views])]
+    (doseq [idx (reverse (sort (keys mw-views)))]
+      (run-unmount! (get mw-views idx))))
+  (swap! app-state* update-in [:tabs tab-id] dissoc :page-view :mw-views)
+  nil)
 
-                            :else
-                            (do
-                              (vreset! resolved {:form :form-1})
-                              raw)))))
-        body        (try
-                      (safe (wrap-mw resolving) render-error-fn req)
-                      (finally
-                        (if-let [page-view @resolved]
-                          (store-page-view! app-state* tab-id
-                                            (assoc page-view
-                                                   :source-fn handler
-                                                   :path-params path-params))
-                          ;; Drop a superseded mount's page-view so it is not
-                          ;; unmounted again.
-                          (swap! app-state* update-in [:tabs tab-id] dissoc :page-view))))]
-    ;; form-1 (or no handler call): the buffered effects came from the render
-    ;; body and middleware, so emit them.
-    (when-not (#{:form-2 :form-3} (:form @resolved))
-      (context/guard-flush-and-activate!))
-    body))
+(defn- with-active-guard
+  "Run thunk `f` with `*render-guard*` in :active mode (same :level as the
+   ambient guard, or nil when no guard is bound)."
+  [f]
+  (if-let [level (some-> context/*render-guard* deref :level)]
+    (binding [context/*render-guard* (atom {:mode :active :level level :events []})]
+      (f))
+    (f)))
+
+(defn- resolve-layer!
+  "Call `f` on `req` under a fresh deferred render guard, detect form-1/2/3,
+   commit via `commit!`, and return the rendered result.
+
+   Form-2 setup and form-3 :mount effects are legal (local guard discarded).
+   Form-1 effects are forwarded to the outer guard so they are flushed after
+   the error boundary returns.  Form-2/3 render fns run under an active guard."
+  [f req commit!]
+  (let [outer-guard context/*render-guard*
+        level       (some-> outer-guard deref :level)
+        local-guard (when level (context/make-guard level))
+        raw         (binding [context/*render-guard* local-guard]
+                      (f req))]
+    (cond
+      (view? raw)
+      (let [resource (run-mount raw)
+            render'  (fn [r'] ((:render raw) resource r'))]
+        (commit! {:form      :form-3
+                  :render-fn render'
+                  :resource  resource
+                  :unmount   (:unmount raw)})
+        (with-active-guard #(render' req)))
+
+      (fn? raw)
+      (do
+        (commit! {:form :form-2 :render-fn raw})
+        (with-active-guard #(raw req)))
+
+      :else
+      (do
+        (commit! {:form :form-1})
+        (when (and outer-guard local-guard)
+          (when-let [events (seq (:events @local-guard))]
+            (swap! outer-guard update :events into events)))
+        raw))))
+
+(defn- normalize-mw-specs
+  [mw-specs path-params]
+  (let [params (or path-params {})]
+    (vec (map-indexed
+           (fn [idx entry]
+             (let [{:keys [mw param-keys]} (if (map? entry) entry {:mw entry :param-keys #{}})
+                   mw-fn                   (if (var? mw) @mw mw)]
+               {:idx         idx
+                :mw-fn       mw-fn
+                :path-params (select-keys params param-keys)
+                :owner       [:mw idx]}))
+           mw-specs))))
+
+(defn- matching-mw-prefix
+  "Length of the outermost prefix of `specs` whose `[mw-fn path-params]`
+   matches `old-mw-views`."
+  [old-mw-views specs]
+  (loop [i 0]
+    (if (= i (count specs))
+      i
+      (let [{:keys [mw-fn path-params]} (nth specs i)
+            old                         (get old-mw-views i)]
+        (if (and old
+                 (identical? mw-fn (:source-fn old))
+                 (= path-params (:path-params old)))
+          (recur (inc i))
+          i)))))
 
 (defn render-page
-  "Resolve and render a page handler through the form-1/2/3 ladder, managing
-   the per-tab page-view lifecycle and the render purity guard.
+  "Resolve and render a page handler (and its `:render-middleware` chain)
+   through the form-1/2/3 ladder, managing per-tab mount lifecycles and the
+   render purity guard.
 
    Returns the raw render result — a hiccup vector/seq, or a Ring response
-   map (when a handler returns `{:status …}`), which the caller passes
-   through unchanged.
+   map (when a handler or middleware returns `{:status …}`), which the caller
+   passes through unchanged.
 
    Arguments:
    - app-state*      — the app-state atom
@@ -198,36 +245,114 @@
                        re-resolved from live routes by the caller
    - req             — the request/context map
    - render-error-fn — `(fn [error req] -> hiccup)` error boundary
-   - wrap-mw         — `(fn [render-fn] -> render-fn)` applying the
-                       render-middleware chain (use `identity` for none)
+   - mw-specs        — sequence of render middleware fns or
+                       `{:mw fn :param-keys #{...}}` maps, outermost first
 
-   The mount boundary is keyed on `[handler path-params]`: a page (re)mounts
-   on first render, on handler-identity change (navigation, Var redefinition),
-   and on a route **path-param** change (the same handler serving a different
-   path-param value).  A superseded mount is unmounted first — its form-3 resource and
-   mount-scoped subviews (`h/watch!`, `h/spawn!`, async) are torn down, and the
-   new mount re-acquires whatever is scoped to the new path-params.  Query-param
-   changes (filters, pagination — cursor-backed view state) re-render in place.
-   form-1 re-runs its body every render."
-  [app-state* tab-id handler req render-error-fn wrap-mw]
-  (let [wrap-mw     (or wrap-mw identity)
-        handler     (if (var? handler) @handler handler)
-        stored      (get-in @app-state* [:tabs tab-id :page-view])
-        path-params (get-in @app-state* [:tabs tab-id :route :path-params])
-        same-mount? (and stored
-                         (identical? handler (:source-fn stored))
-                         (= path-params (:path-params stored)))]
-    (if (and same-mount? (not= :form-1 (:form stored)))
-      ;; Fast path — form-2/3 already mounted: render via the cached pure fn.
-      (do
-        (context/guard-discard!)
-        (safe (wrap-mw (:render-fn stored)) render-error-fn req))
-      ;; (Re)resolve — first render, form-1, or remount (handler/path-params
-      ;; changed).
-      (do
-        (when (and stored (not same-mount?))
-          ;; Remount: tear down the old mount's form-3 resource and mount-scoped
-          ;; subviews (h/watch!, h/spawn!, async); the new mount re-registers.
-          (run-unmount! stored)
-          (subview/teardown-mount-scoped! app-state* tab-id))
-        (resolve-and-render! app-state* tab-id handler req render-error-fn wrap-mw)))))
+   Mount boundaries:
+   - Each `:render-middleware` layer is keyed on `[mw-fn prefix-path-params]`,
+     where `prefix-path-params` are the path params from the Reitit route
+     prefix where the middleware was declared (`{}` for handler-level
+     middleware).  A middleware stays mounted across sibling route
+     navigations within the same prefix params, keeping its form-3 resource
+     and mount-scoped subviews (`h/watch!`, `h/spawn!`) alive.
+   - The leaf page handler is keyed on `[handler path-params]`, and also
+     remounts if any enclosing middleware remounted or left the chain.
+   - Superseded mounts are unmounted innermost-first before the new mount
+     runs.  Query-param changes re-render in place.  form-1 re-runs its body
+     every render."
+  [app-state* tab-id handler req render-error-fn mw-specs]
+  (let [handler          (if (var? handler) @handler handler)
+        path-params      (get-in @app-state* [:tabs tab-id :route :path-params])
+        specs            (normalize-mw-specs mw-specs path-params)
+        old-mw-views     (get-in @app-state* [:tabs tab-id :mw-views] {})
+        old-page-view    (get-in @app-state* [:tabs tab-id :page-view])
+        keep-prefix      (matching-mw-prefix old-mw-views specs)
+        stale-mw-idxs    (->> (keys old-mw-views)
+                              (filter #(>= % keep-prefix))
+                              sort
+                              reverse)
+        outer-unchanged? (and (= keep-prefix (count specs))
+                              (empty? stale-mw-idxs))
+        same-page-mount? (and outer-unchanged?
+                              old-page-view
+                              (identical? handler (:source-fn old-page-view))
+                              (= path-params (:path-params old-page-view)))]
+    ;; Tear down superseded mounts innermost-first: page first, then stale
+    ;; middleware layers from innermost to outermost.
+    (when (and old-page-view (not same-page-mount?))
+      (unmount-page-view! app-state* tab-id))
+    (doseq [idx stale-mw-idxs]
+      (unmount-mw-view! app-state* tab-id idx))
+
+    (let [reached-mws   (volatile! #{})
+          reached-page? (volatile! false)
+          resolved-page (volatile! nil)
+          resolved-mws  (volatile! {})
+          leaf-fn       (if (and same-page-mount? (not= :form-1 (:form old-page-view)))
+                          (fn [r]
+                            (vreset! reached-page? true)
+                            (binding [context/*mount-owner* :page]
+                              (with-active-guard #((:render-fn old-page-view) r))))
+                          (fn [r]
+                            (vreset! reached-page? true)
+                            (binding [context/*mount-owner* :page]
+                              (if-let [{:keys [form render-fn]} @resolved-page]
+                                (if (= :form-1 form)
+                                  (with-active-guard #(handler r))
+                                  (with-active-guard #(render-fn r)))
+                                (resolve-layer!
+                                  handler r
+                                  (fn [pv]
+                                    (vreset! resolved-page pv)
+                                    (store-page-view! app-state* tab-id
+                                                      (assoc pv
+                                                             :source-fn   handler
+                                                             :path-params path-params))))))))
+          outer-fn      (reduce
+                          (fn [inner-fn {:keys [idx mw-fn owner] mw-params :path-params}]
+                            (let [old (when (< idx keep-prefix) (get old-mw-views idx))]
+                              (if (and old (not= :form-1 (:form old)))
+                                (do
+                                  (reset! (:next-fn* old) inner-fn)
+                                  (fn [r]
+                                    (vswap! reached-mws conj idx)
+                                    (binding [context/*mount-owner* owner]
+                                      (with-active-guard #((:render-fn old) r)))))
+                                (fn [r]
+                                  (vswap! reached-mws conj idx)
+                                  (binding [context/*mount-owner* owner]
+                                    (if-let [{:keys [form render-fn next-fn*]} (get @resolved-mws idx)]
+                                      (if (= :form-1 form)
+                                        (with-active-guard #((mw-fn inner-fn) r))
+                                        (do
+                                          (reset! next-fn* inner-fn)
+                                          (with-active-guard #(render-fn r))))
+                                      (let [next-fn* (atom inner-fn)
+                                            wrapped  (mw-fn (fn [r'] (@next-fn* r')))]
+                                        (resolve-layer!
+                                          wrapped r
+                                          (fn [mv]
+                                            (let [mv (assoc mv
+                                                            :source-fn   mw-fn
+                                                            :path-params mw-params
+                                                            :next-fn*    next-fn*
+                                                            :owner       owner)]
+                                              (vswap! resolved-mws assoc idx mv)
+                                              (store-mw-view! app-state* tab-id idx mv)))))))))))
+                          leaf-fn
+                          (reverse specs))
+          body          (try
+                          (safe outer-fn render-error-fn req)
+                          (finally
+                            ;; If an outer middleware short-circuited (e.g. redirect)
+                            ;; or threw before reaching an inner mounted layer, tear
+                            ;; down those unreached mounts innermost-first.
+                            (when (and same-page-mount? (not @reached-page?))
+                              (unmount-page-view! app-state* tab-id))
+                            (doseq [idx   (reverse (range keep-prefix))
+                                    :when (not (contains? @reached-mws idx))]
+                              (unmount-mw-view! app-state* tab-id idx))))]
+      ;; Flush any form-1 effects collected during this render and activate the
+      ;; outer guard for lazy hiccup realization.
+      (context/guard-flush-and-activate!)
+      body)))

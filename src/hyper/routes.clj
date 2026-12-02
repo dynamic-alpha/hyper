@@ -9,8 +9,51 @@
             [reitit.coercion :as coercion]
             [reitit.coercion.malli :as reitit.malli]
             [reitit.core :as reitit]
+            [reitit.impl :as reitit.impl]
             [reitit.ring :as ring]
             [taoensso.telemere :as t]))
+
+(defn- path-param-keys
+  [path]
+  (if (seq path)
+    (:path-params (reitit.impl/parse path {}))
+    #{}))
+
+(defn annotate-render-middleware
+  "Walk a Reitit route tree and replace each node's `:render-middleware`
+   entries with `{:mw fn :param-keys #{...}}` maps recording the path-param
+   keys present in the route prefix where that middleware was declared.
+   Already-annotated maps are preserved as-is.  When Reitit subsequently
+   flattens the tree, its default meta-merge concatenates the vectors in
+   outermost-to-innermost order, keeping each entry's declaring prefix."
+  ([routes] (annotate-render-middleware routes ""))
+  ([routes prefix]
+   (cond
+     (and (vector? routes) (string? (first routes)))
+     (let [[seg & rest-items] routes
+           full-path          (str prefix seg)
+           [data children]    (if (map? (first rest-items))
+                                [(first rest-items) (rest rest-items)]
+                                [nil rest-items])
+           data'              (if-let [mws (:render-middleware data)]
+                                (let [pkeys (path-param-keys full-path)]
+                                  (assoc data :render-middleware
+                                         (with-meta
+                                           (mapv (fn [mw]
+                                                   (if (map? mw)
+                                                     mw
+                                                     {:mw mw :param-keys pkeys}))
+                                                 mws)
+                                           (meta mws))))
+                                data)]
+       (into (cond-> [seg] data' (conj data'))
+             (map #(annotate-render-middleware % full-path))
+             children))
+
+     (sequential? routes)
+     (mapv #(annotate-render-middleware % prefix) routes)
+
+     :else routes)))
 
 (defn index-routes
   "Build a {route-name → route-data} map from a routes vector for O(1) lookups.
@@ -22,7 +65,7 @@
           (keep (fn [[_path data]]
                   (when-let [n (:name data)]
                     [n data])))
-          (-> routes reitit/router reitit/routes))
+          (-> routes annotate-render-middleware reitit/router reitit/routes))
     {}))
 
 (defn find-render-fn

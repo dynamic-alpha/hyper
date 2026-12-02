@@ -30,7 +30,6 @@
             [hyper.effects :as effects]
             [hyper.lifecycle :as lifecycle]
             [hyper.reactive :as reactive]
-            [hyper.render :as render]
             [hyper.render.error :as render.error]
             [hyper.routes :as routes]
             [hyper.state :as state]
@@ -214,13 +213,12 @@
        ;; Bind context vars and render
        (push-thread-bindings (context/render-bindings req app-state*))
        (try
-         (let [wrap-mw         #(render/apply-render-middleware % (:render-middleware opts))
-               render-error-fn (or (get @app-state* :render-error) render.error/minimal)
+         (let [render-error-fn (or (get @app-state* :render-error) render.error/minimal)
                ;; Route through the same form-1/2/3 dispatch as render-tab so
                ;; test-page exercises form-2 (fn) and form-3 (View) handlers
                ;; and the render purity guard, while preserving the result map.
                body            (lifecycle/render-page app-state* tab-id handler req
-                                                      render-error-fn wrap-mw)
+                                                      render-error-fn (:render-middleware opts))
                ;; Ring response passthrough
                ring?           (and (map? body) (:status body))]
            (if ring?
