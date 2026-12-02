@@ -401,3 +401,65 @@
                                   :query-string   (str "action-id=" id)
                                   :headers        {}}))))
     (is (nil? (get-in @app* [:tabs "T" :data :n])))))
+
+(deftest test-parent-action-passed-into-child-reactive-region
+  (let [outer*         (atom :v1)
+        inner*         (atom 0)
+        closed         (atom [])
+        [handler app*] (page-handler
+                         (fn [_]
+                           (h/reactive {:key :outer} [outer*]
+                                       (let [o     @outer*
+                                             close (h/action {:as "close"} (swap! closed conj o))]
+                                         [:div
+                                          [:span (name o)]
+                                          (h/reactive {:key :inner} [inner*]
+                                                      [:button {:data-on:click close} (str "Close " @inner*)])]))))
+        base           (render-version (get-page handler))
+        inner-id       (some #(when (and (not= % "r_T_outer")
+                                         (str/ends-with? % "_inner"))
+                                %)
+                             (keys (get-in @app* [:tabs "T" :subviews])))]
+    (is (some? inner-id))
+    (testing "child partial render keeps the parent's action clickable"
+      (swap! inner* inc)
+      (let [[html vi] (partial-render! app* inner-id)
+            id        (action-id html "Close 1")]
+        (is (some? id))
+        (is (= 204 (:status (post-queue! handler base [(queued {:id id :seq 1 :v vi :region inner-id})]))))
+        (is (= [:v1] @closed))))
+    (testing "after parent partial render, child partial render invokes the updated parent closure"
+      (reset! outer* :v2)
+      (partial-render! app* "r_T_outer")
+      (swap! inner* inc)
+      (let [[html vi] (partial-render! app* inner-id)
+            id        (action-id html "Close 2")]
+        (is (some? id))
+        (is (= 204 (:status (post-queue! handler base [(queued {:id id :seq 2 :v vi :region inner-id})]))))
+        (is (= [:v1 :v2] @closed))))))
+
+(deftest test-page-action-and-expr-passed-into-reactive-region
+  (let [inner*         (atom 0)
+        clicks         (atom 0)
+        keys-pressed   (atom 0)
+        [handler app*] (page-handler
+                         (fn [_]
+                           (let [click-act (h/action (swap! clicks inc))
+                                 key-act   (h/action (swap! keys-pressed inc))
+                                 on-key    (h/expr (when (= evt.key "Escape") key-act))]
+                             [:div
+                              (h/reactive {:key :x} [inner*]
+                                          [:div
+                                           [:button {:data-on:click click-act} (str "Click " @inner*)]
+                                           [:button {:data-on:keydown on-key} (str "Key " @inner*)]])])))
+        base           (render-version (get-page handler))]
+    (swap! inner* inc)
+    (let [[html vx] (partial-render! app* "r_T_x")
+          click-id  (action-id html "Click 1")
+          key-id    (action-id html "Key 1")]
+      (is (some? click-id))
+      (is (some? key-id))
+      (is (= 204 (:status (post-queue! handler base [(queued {:id click-id :seq 1 :v vx :region "r_T_x"})
+                                                     (queued {:id key-id :seq 2 :v vx :region "r_T_x"})]))))
+      (is (= 1 @clicks))
+      (is (= 1 @keys-pressed)))))

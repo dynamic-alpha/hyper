@@ -868,11 +868,12 @@
                                       (str "a_" tab-id# "_" idx#))
            ;; The upload status ref lets the /hyper/upload handler transition
            ;; its phase/result; nil for non-upload actions.
-           _#                       (actions/register-action! app-state*# session-id# tab-id# action-fn# action-id#
-                                                              (cond-> ~(when as-name {:as as-name})
-                                                                upload-ref# (assoc :upload-ref upload-ref#)))
+           opts#                    (cond-> ~(when as-name {:as as-name})
+                                      upload-ref# (assoc :upload-ref upload-ref#))
+           _#                       (actions/register-action! app-state*# session-id# tab-id# action-fn# action-id# opts#)
+           action-data#             (actions/action-entry session-id# tab-id# action-fn# opts#)
            base-path#               (get @app-state*# :base-path "")]
-       (uploads/build-expr action-id# '~used-params (actions/sanitize-guard ~js) base-path# upload-ref#))))
+       (uploads/build-expr action-id# '~used-params (actions/sanitize-guard ~js) base-path# upload-ref# action-data#))))
 
 ;; ---------------------------------------------------------------------------
 ;; Client-side expressions and components (re-exports)

@@ -294,11 +294,20 @@
               (signal/clj->js-literal v))))
 
 (defn substitute
-  "Replace placeholders in a compiled template with spliced runtime values."
+  "Replace placeholders in a compiled template with spliced runtime values.
+   Returns a `RawExpr` carrying any `:on-render` callbacks from spliced
+   `RawExpr` values."
   [template pairs]
-  (reduce (fn [s [ph v mode]] (str/replace s ph (splice v mode)))
-          template
-          pairs))
+  (let [js        (reduce (fn [s [ph v mode]] (str/replace s ph (splice v mode)))
+                          template
+                          pairs)
+        callbacks (into []
+                        (keep (fn [[_ v mode]]
+                                (when (and (= :value mode) (instance? hyper.datastar.RawExpr v))
+                                  (:on-render v))))
+                        pairs)]
+    (datastar/raw-expr js (when (seq callbacks)
+                            (fn [] (run! #(%) callbacks))))))
 
 ;; ---------------------------------------------------------------------------
 ;; The macro

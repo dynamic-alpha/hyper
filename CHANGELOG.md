@@ -31,6 +31,11 @@
 
 ### Bug Fixes
 
+- Actions in child reactive regions - An `h/action` (or an `h/expr`
+  referencing one) created in a page or parent `h/reactive` region and passed
+  into a child `h/reactive` region now stays clickable after the child
+  region partially re-renders.
+
 - Component attributes - An `h/expr` or `h/action` passed as a `defc`
   attribute renders as `return (<expression>)`, the same as any other
   attribute, instead of as JSON.

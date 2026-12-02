@@ -93,12 +93,18 @@
    macro.
 
    Returns a `hyper.datastar/RawExpr` so the result both renders as an HTML
-   attribute value and splices as raw JS inside `h/expr`."
-  [action-id used-params guard-js base-path upload-ref]
-  (datastar/raw-expr
-    (if-let [mp (some (fn [[_ d]] (when (:multipart? d) d)) used-params)]
-      (build-upload-expr action-id (:js mp) upload-ref base-path guard-js)
-      (actions/build-action-expr action-id used-params guard-js base-path))))
+   attribute value and splices as raw JS inside `h/expr`.  When `action-data`
+   is provided, realizing the expression in a render records the action in
+   that render's accumulators."
+  ([action-id used-params guard-js base-path upload-ref]
+   (build-expr action-id used-params guard-js base-path upload-ref nil))
+  ([action-id used-params guard-js base-path upload-ref action-data]
+   (datastar/raw-expr
+     (if-let [mp (some (fn [[_ d]] (when (:multipart? d) d)) used-params)]
+       (build-upload-expr action-id (:js mp) upload-ref base-path guard-js)
+       (actions/build-action-expr action-id used-params guard-js base-path))
+     (when action-data
+       #(actions/record-rendered-action! action-id action-data)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Server-side multipart parsing

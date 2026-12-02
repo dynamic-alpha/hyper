@@ -55,6 +55,24 @@
                              (str/join ","))]
         (str js-injection "@hyperAction('" action-id "', {" obj-entries "})")))))
 
+(defn action-entry
+  "Build the stored action-data map for an action registration."
+  [session-id tab-id action-fn opts]
+  (cond-> {:fn         action-fn
+           :session-id session-id
+           :tab-id     tab-id}
+    (:as opts)         (assoc :as (:as opts))
+    (:upload-ref opts) (assoc :upload-ref (:upload-ref opts))))
+
+(defn record-rendered-action!
+  "Record `action-id` and `action-data` into the active render's accumulators,
+   if any."
+  [action-id action-data]
+  (when-let [acc context/*registered-action-ids*]
+    (swap! acc conj action-id))
+  (when-let [acc context/*rendered-actions*]
+    (swap! acc assoc action-id action-data)))
+
 (defn register-action!
   "Register an action function and return its ID.
    Stores in app-state under [:actions action-id].
@@ -72,20 +90,13 @@
   ([app-state* session-id tab-id action-fn action-id]
    (register-action! app-state* session-id tab-id action-fn action-id nil))
   ([app-state* session-id tab-id action-fn action-id opts]
-   (let [action-data (cond-> {:fn         action-fn
-                              :session-id session-id
-                              :tab-id     tab-id}
-                       (:as opts)         (assoc :as (:as opts))
-                       (:upload-ref opts) (assoc :upload-ref (:upload-ref opts)))]
+   (let [action-data (action-entry session-id tab-id action-fn opts)]
      (swap! app-state* (fn [state]
                          (-> state
                              (assoc-in [:actions action-id] action-data)
                              (update-in [:actions-by-tab tab-id]
                                         (fnil conj #{}) action-id))))
-     (when-let [acc context/*registered-action-ids*]
-       (swap! acc conj action-id))
-     (when-let [acc context/*rendered-actions*]
-       (swap! acc assoc action-id action-data)))
+     (record-rendered-action! action-id action-data))
    action-id))
 
 ;; ---------------------------------------------------------------------------
