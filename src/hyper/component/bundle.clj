@@ -8,7 +8,8 @@
    hyper.server) and injected into the page head with a content-hashed URL
    (see hyper.render), which makes the response immutable-cacheable and lets
    REPL redefinition hot-swap the bundle over SSE."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.edn :as edn]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [hyper.component :as component]
             [squint.compiler.source-map :as sm]))
@@ -61,9 +62,9 @@
         segments (loop [[c & more] components, line (sm/count-newlines prefix), acc []]
                    (if-not c
                      acc
-                     (let [{:keys [segments source]} (:source-map c)
-                           acc                       (into acc (map (fn [[gl gc sl sc]] [(+ gl line) gc sl sc (index source)]))
-                                                           (when source segments))]
+                     (let [{:keys [segments-edn source]} (:source-map c)
+                           acc                           (into acc (map (fn [[gl gc sl sc]] [(+ gl line) gc sl sc (index source)]))
+                                                               (when source (edn/read-string segments-edn)))]
                        (recur more (+ line 1 (sm/count-newlines (:js c))) acc))))]
     (when (seq segments)
       (sm/encode segments {:file            "components.js"

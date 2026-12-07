@@ -2,7 +2,9 @@
   "Unit tests for hyper.component and its sub-namespaces — squint
    compilation, the component registry, attribute serialization,
    macro-time hiccup compilation, and bundle assembly."
-  (:require [clojure.string :as str]
+  (:require [babashka.fs :as fs]
+            [clojure.edn :as edn]
+            [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
             [dev.onionpancakes.chassis.core :as c]
             [hyper.component :as hc]
@@ -327,8 +329,9 @@
       (render
         [:span (str label "!")]))
 
-    (let [{:keys [line file]}       (meta #'sm-widget)
-          {:keys [segments source]} (get-in @hc/registry* ["sm-widget" :source-map])]
+    (let [{:keys [line file]}           (meta #'sm-widget)
+          {:keys [segments-edn source]} (get-in @hc/registry* ["sm-widget" :source-map])
+          segments                      (edn/read-string segments-edn)]
       (testing "defc maps the str call to its line in the source file"
         (is (= file source))
         (is (= #{(+ line 2)} (set (map #(nth % 2) segments)))))
@@ -387,6 +390,49 @@
                  (render [:i x]))))
       (is (contains? @hc/registry* "repl-widget"))
       (is (nil? (get-in @hc/registry* ["repl-widget" :source-map]))))))
+
+(defn- large-widget-source [lines]
+  (str "(ns hyper.component-test.large-widget)\n"
+       "(hyper.component/defc large-widget\n"
+       "  [{:keys [a]}]\n"
+       "  (render\n"
+       "    [:div\n"
+       (str/join "\n" lines)
+       "]))"))
+
+(defn- load-large-widget [lines]
+  (let [file (str (fs/create-temp-file {:prefix "large_widget" :suffix ".clj"}))]
+    (fs/delete-on-exit file)
+    (spit file (large-widget-source lines))
+    (load-file file)
+    file))
+
+(deftest test-defc-large-component
+  (with-fresh-registry
+    (try
+      (testing "defc with 5000 source map segments registers them"
+        (let [file                          (load-large-widget (repeat 1000 "(f (g (h a)))"))
+              {:keys [segments-edn source]} (get-in @hc/registry* ["large-widget" :source-map])
+              segments                      (edn/read-string segments-edn)]
+          (is (= file source))
+          (is (< 65535 (count segments-edn)))
+          (is (= 5000 (count segments)))
+          (is (= (set (range 5 1005)) (set (map #(nth % 2) segments))))))
+
+      (testing "defc with *print-length* 3 and *print-level* 1 registers every segment"
+        (binding [*print-length* 3
+                  *print-level*  1]
+          (load-large-widget (repeat 4 "(f a)")))
+        (let [segments (edn/read-string (get-in @hc/registry* ["large-widget" :source-map :segments-edn]))]
+          (is (= #{5 6 7 8} (set (map #(nth % 2) segments))))
+          (is (string? (:source-map (hcb/bundle true))))))
+
+      (testing "defc with a 70000 char string registers its js"
+        (let [text (apply str (repeat 70000 "x"))]
+          (load-large-widget [(pr-str text)])
+          (is (str/includes? (get-in @hc/registry* ["large-widget" :js]) text))))
+      (finally
+        (remove-ns 'hyper.component-test.large-widget)))))
 
 (deftest test-defc-requires
   (with-fresh-registry

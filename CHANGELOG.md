@@ -82,6 +82,9 @@
   `this-as`, `js-obj` and `array` resolve. This takes a clj-kondo release
   with `:clj-kondo/lang` support. Older versions lint the segments as before.
 
+- Large components - A `defc` with more than 64KB of compiled JavaScript or
+  about 2000 source map segments no longer fails to compile.
+
 ## 0.4.0 — 2026-11-16
 
 ### Upgrading
