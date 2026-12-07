@@ -217,6 +217,45 @@
       (is (= 1 (get-in r2 [:cursors :tab :count])))
       (is (str/includes? (:body-html r2) "1")))))
 
+(defn- env-page [_req]
+  [:div
+   [:span (str "db=" (h/env :db))]
+   [:button {:data-on:click (h/action {:as "read-env"}
+                                      (reset! (h/tab-cursor :seen) (h/env :db)))}
+    "Read"]])
+
+(deftest test-page-env
+  (testing ":env is readable with h/env during render"
+    (let [result (ht/test-page env-page {:env {:db :my-db}})]
+      (is (str/includes? (:body-html result) "db=:my-db"))))
+
+  (testing ":env is readable with h/env in test-action"
+    (let [result (ht/test-page env-page {:env {:db :my-db}})
+          after  (ht/test-action result "read-env")]
+      (is (= :my-db (get-in after [:cursors :tab :seen])))))
+
+  (testing ":env persists across re-renders sharing :app-state"
+    (let [r1 (ht/test-page env-page {:env {:db :my-db}})
+          r2 (ht/test-page env-page {:app-state (:app-state r1)})]
+      (is (str/includes? (:body-html r2) "db=:my-db"))))
+
+  (testing "a later :env replaces the earlier one"
+    (let [r1 (ht/test-page env-page {:env {:db :old}})
+          r2 (ht/test-page env-page {:app-state (:app-state r1) :env {:db :new}})]
+      (is (str/includes? (:body-html r2) "db=:new"))
+      (is (= :new (get-in (ht/test-action r2 "read-env") [:cursors :tab :seen])))))
+
+  (testing ":hyper/env in :req reaches test-action"
+    (let [result (ht/test-page env-page {:req {:hyper/env {:db :from-req}}})
+          after  (ht/test-action result "read-env")]
+      (is (str/includes? (:body-html result) "db=:from-req"))
+      (is (= :from-req (get-in after [:cursors :tab :seen])))))
+
+  (testing "no :env leaves h/env nil"
+    (let [result (ht/test-page env-page)]
+      (is (str/includes? (:body-html result) "db=<"))
+      (is (nil? (get-in (ht/test-action result "read-env") [:cursors :tab :seen]))))))
+
 ;; ---------------------------------------------------------------------------
 ;; test-action
 ;; ---------------------------------------------------------------------------

@@ -140,6 +140,13 @@
    - :param-transformer — Malli transformer for route params of the router built
                      from :routes, as passed to create-handler.
                      Default: `default-malli-transformer`.
+   - :env         — Environment map, as Ring middleware would set on
+                     :hyper/env. Read with `h/env` during render and in
+                     actions run via `test-action`. It is stored on the tab,
+                     like the server does, so it persists across re-renders
+                     that share :app-state until a later call passes a new one.
+                     A :hyper/env key in :req is used when :env is absent.
+                     Example: {:env {:db my-db :config {:feature-x true}}}
    - :req         — Extra keys to merge into the request map passed to handler.
    - :render-middleware — Vector of middleware fns to wrap the handler.
                      Each is (fn [handler] (fn [req] ...)), identical to Ring
@@ -184,6 +191,11 @@
      (state/get-or-create-tab! app-state* session-id tab-id)
      (state/set-tab-route! app-state* tab-id route)
 
+     ;; Stash env per-tab as the server does on each HTTP request, so it
+     ;; reaches h/env in render, in test-action, and in later re-renders.
+     (when-let [env (or (:env opts) (:hyper/env extra-req))]
+       (swap! app-state* assoc-in [:tabs tab-id :env] env))
+
      ;; Store a bound router + flattened routes so h/navigate (render) and
      ;; effects/navigate! (action) can resolve named routes in tests.
      (when resolved
@@ -201,12 +213,14 @@
 
      ;; Build the request context
      (let [effective-router (or (:router resolved) (get @app-state* :router))
+           env              (get-in @app-state* [:tabs tab-id :env])
            req              (cond-> {:hyper/session-id session-id
                                      :hyper/tab-id     tab-id
                                      :hyper/app-state  app-state*
                                      :hyper/route      route}
                               effective-router (assoc :hyper/router effective-router)
-                              extra-req        (merge extra-req))]
+                              extra-req        (merge extra-req)
+                              env              (assoc :hyper/env env))]
 
        ;; Bind context vars and render
        (push-thread-bindings (context/render-bindings req app-state*))

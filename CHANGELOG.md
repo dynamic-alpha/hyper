@@ -31,6 +31,12 @@
   `(h/create-handler routes :brotli {:quality 6})`. The quality is from 0 to
   11 and defaults to 5. `:brotli false` turns compression off.
 
+- Testing - `hyper.test/test-page` takes `:env`, the environment that `h/env`
+  reads: `(ht/test-page my-page {:env {:db db}})`. It is stored on the tab, so
+  actions run with `test-action` and later renders that share `:app-state`
+  read it too. Before, `:hyper/env` passed in `:req` reached only the render,
+  and `h/env` in `test-action` gave nil.
+
 ### Performance
 
 - Single-commit full renders & nested partial dedup - Full renders now batch
