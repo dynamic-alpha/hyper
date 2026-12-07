@@ -408,6 +408,16 @@
         (is (str/includes? bundle-js "import * as d3 from 'https://esm.sh/d3@7';"))
         (is (str/includes? bundle-js "import * as chart_lib from 'https://esm.sh/chart';"))))
 
+    (testing "alias/default compiles to the default export of the module"
+      #_{:clj-kondo/ignore [:inline-def]}
+      (hc/defc default-chart
+        {:require [["https://esm.sh/cytoscape" :as cy]]}
+        [{:keys [options]}]
+        (render [:div])
+        (mount [_]
+          (cy/default options)))
+      (is (str/includes? (get-in @hc/registry* ["default-chart" :js]) "cy.default(")))
+
     (testing "same URL+alias across components imports once"
       #_{:clj-kondo/ignore [:inline-def]}
       (hc/defc other-chart
