@@ -1403,7 +1403,7 @@
         (testing "404 when no component carries a source map"
           (is (= 404 (:status (handler {})))))
         (swap! component/registry* assoc-in ["m-widget" :source-map]
-               {:segments [[0 0 0 0]] :source "hyper/server_test.clj"})
+               {:segments-edn "[[0 0 0 0]]" :source "hyper/server_test.clj"})
         (testing "200 with the bundle's source map JSON"
           (let [resp (handler {})]
             (is (= 200 (:status resp)))

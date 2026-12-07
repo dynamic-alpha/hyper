@@ -85,6 +85,9 @@
 - Default imports - `alias/default` in a `defc` with `:require` compiles to
   `alias.default` again instead of `alias.default$`.
 
+- Large components - A `defc` with more than 64KB of compiled JavaScript or
+  about 2000 source map segments no longer fails to compile.
+
 ## 0.4.0 — 2026-11-16
 
 ### Upgrading

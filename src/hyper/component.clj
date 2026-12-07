@@ -366,6 +366,16 @@
       (seq requires) (conj (ns-form tag-name requires))
       true (conj (list '$define tag-name spec)))))
 
+(defn- string-form
+  "Returns a form that evaluates to s.
+   Each string constant in the form is at most 16384 chars, below the class
+   file limit of 65535 UTF-8 bytes."
+  [^String s]
+  (if (<= (count s) 16384)
+    s
+    `(str ~@(map #(subs s % (min (count s) (+ % 16384)))
+                 (range 0 (count s) 16384)))))
+
 (defmacro defc
   "Define a client-side web component.
 
@@ -489,16 +499,19 @@
         ;; testable (with-redefs of registry* works).
         {:as         compiled
          compiled-js :body
-         core-vars   :used-core-vars} (compile-squint* forms {:source-map true})]
+         core-vars   :used-core-vars} (compile-squint* forms {:source-map true})
+        segments-edn                  (binding [*print-length* nil
+                                                *print-level*  nil]
+                                        (pr-str (:source-map-segments compiled)))]
     `(do
        (check-alias-conflicts! ~tag-name '~requires)
        (swap! registry* assoc ~tag-name {:attrs      ~attr-keys
                                          :requires   '~requires
-                                         :js         ~compiled-js
+                                         :js         ~(string-form compiled-js)
                                          :core-vars  ~core-vars
                                          :source-map ~(when (not= "NO_SOURCE_PATH" *file*)
-                                                        {:segments (:source-map-segments compiled)
-                                                         :source   *file*})})
+                                                        {:segments-edn (string-form segments-edn)
+                                                         :source       *file*})})
        (defn ~cname
          ~@(when docstring [docstring])
          [attr-map# & children#]
