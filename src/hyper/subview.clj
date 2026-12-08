@@ -60,11 +60,11 @@
 
 (defn scoped-id
   "Compose a CSS-safe region id from `prefix`, `tab-id`, the ambient
-   `*region-path*`, and `token`.  A nested region encodes its parent path as a
+   region path, and `token`.  A nested region encodes its parent path as a
    hex hash segment rather than a path-joined string, so the id stays a valid
    `#id` selector for Datastar morphing."
   [prefix tab-id token]
-  (let [parent context/*region-path*]
+  (let [parent (context/region-path)]
     (if (empty? parent)
       (str prefix tab-id "_" token)
       (str prefix tab-id "_" (format "%08x" (bit-and (hash parent) 0xffffffff)) "_" token))))
@@ -542,34 +542,24 @@
     marked))
 
 (defn- run-region-body
-  "Run a region's `render-fn` under region path `path` during a render, and
-   realize its body there (see `realize`), so lazy seqs, fns and derefs
-   in it run inside the region.  Views in the body are numbered within
-   `view-scope`.  A view's region also binds its h/watch! `collector`, the
-   cursor `dep-paths` it covers and its mount `owner`.  Returns
+  "Run a region's `render-fn` in a region of its own during a render (see
+   `context/child-region`; `opts` is its), at `path` with its views scoped by
+   `view-scope`, and realize its body there (see `realize`), so lazy seqs,
+   fns and derefs in it run inside the region.  Returns
    `[body action-idx nested-ids dep-paths]`: the body, the render's position
    counter before it ran, the ids of the subviews it registered, and the
    cursor paths it covered when it finished."
   ([path view-scope render-fn]
    (run-region-body path view-scope render-fn nil))
-  ([path view-scope render-fn {:keys [collector dep-paths owner]}]
-   (let [registered (atom #{})
+  ([path view-scope render-fn opts]
+   (let [parent     context/*region*
+         region     (context/child-region parent path view-scope opts)
          action-idx (some-> context/*action-idx* deref)
-         dep-paths  (or dep-paths context/*region-dep-paths*)]
-     ;; One frame: a render pushes one per region.
-     (push-thread-bindings {#'context/*region-path*       path
-                            #'context/*view-scope*        view-scope
-                            #'context/*view-counter*      (atom 0)
-                            #'context/*view-watches*      collector
-                            #'context/*region-registered* registered
-                            #'context/*region-dep-paths*  dep-paths
-                            #'context/*mount-owner*       (or owner context/*mount-owner*)})
-     (let [[body dep-paths] (try
-                              (let [body (realize (render-fn))]
-                                [body context/*region-dep-paths*])
-                              (finally (pop-thread-bindings)))]
-       (some-> context/*region-registered* (swap! into @registered))
-       [body action-idx (when context/*registered-subview-ids* @registered) dep-paths]))))
+         body       (binding [context/*region* region]
+                      (realize (render-fn)))
+         registered @(:registered region)]
+     (some-> parent :registered (swap! into registered))
+     [body action-idx (when context/*registered-subview-ids* registered) @(:dep-paths region)])))
 
 (defn- cursor-dep-path-xf
   "Transducer: the full paths of the `app-state*`-backed Cursors among deps."
@@ -606,7 +596,7 @@
                   {:tab-id      tab-id
                    :app-state*  app-state*
                    :instance-id (if token (scoped-id "r_" tab-id token) fallback-id)
-                   :path        (cond-> context/*region-path* token (conj token))
+                   :path        (cond-> (context/region-path) token (conj token))
                    :form-1?     true
                    :plain-args? true})))
 
@@ -668,9 +658,10 @@
           (try
             (when-let [idx (:action-idx spec)]
               (reset! context/*action-idx* idx))
-            (binding [context/*region-path*      (:region-path spec [])
-                      context/*region-dep-paths* (:region-dep-paths spec #{})
-                      context/*view-scope*       (:view-scope spec sid)]
+            (binding [context/*region* (context/child-region context/*region*
+                                                             (:region-path spec [])
+                                                             (:view-scope spec sid)
+                                                             {:dep-paths (:region-dep-paths spec #{})})]
               (let [;; What the body reads, as render-reactive! records it; not
                   ;; derefed in the swap fn below, which may retry.
                     dep-vals    (mapv deref deps)
@@ -883,17 +874,18 @@
 
 (defn- view-id
   [tab-id f props]
-  (let [scope (format "%08x" (bit-and (hash (str context/*view-scope*)) 0xffffffff))
-        k     (when (map? props) (:key props))
-        token (if (some? k)
-                (str "k" (key->token k) "_"
-                     (format "%08x" (bit-and (hash (.getName (class f))) 0xffffffff)))
-                (str "p" (if-let [c context/*view-counter*] (swap! c inc) 0)))]
+  (let [region context/*region*
+        scope  (format "%08x" (bit-and (hash (str (:scope region "page"))) 0xffffffff))
+        k      (when (map? props) (:key props))
+        token  (if (some? k)
+                 (str "k" (key->token k) "_"
+                      (format "%08x" (bit-and (hash (.getName (class f))) 0xffffffff)))
+                 (str "p" (if-let [c (:counter region)] (swap! c inc) 0)))]
     (str "v_" tab-id "_" scope "_" token)))
 
 ;; What a view's setup or render passes to h/watch!: the sources, in order,
-;; and, for a render, the value each had when watched.  Bound as
-;; `context/*view-watches*`; used by one thread.
+;; and, for a render, the value each had when watched.  The :watches of the
+;; view's region (see `context/*region*`); used by one thread.
 (deftype ViewCollector [^java.util.ArrayList watches ^java.util.HashMap vals app-state])
 
 (defn- view-collector
@@ -909,14 +901,15 @@
    make the page depend on it.  In a render, records the source's value now,
    before the body reads it."
   [source]
-  (let [^ViewCollector c context/*view-watches*]
+  (let [region           context/*region*
+        ^ViewCollector c (:watches region)]
     (.add ^java.util.ArrayList (.-watches c) source)
     (when (and (instance? Cursor source)
                (identical? (.-parent-atom ^Cursor source) (.-app-state c)))
-      (let [path (.-full-path ^Cursor source)
-            rdp  context/*region-dep-paths*]
-        (when-not (contains? rdp path)
-          (set! context/*region-dep-paths* (conj rdp path)))))
+      (let [path      (.-full-path ^Cursor source)
+            dep-paths (:dep-paths region)]
+        (when-not (contains? @dep-paths path)
+          (vswap! dep-paths conj path))))
     (when-let [^java.util.HashMap vals (.-vals c)]
       (when-not (.containsKey vals source)
         (.put vals source @source))))
@@ -962,7 +955,7 @@
    view's call was its render, so they go to `collector`."
   [app-state* tab-id sid f args epoch ^ViewCollector collector form-1?]
   (let [setup      (view-collector app-state* form-1?)
-        resolved   (binding [context/*view-watches* setup]
+        resolved   (binding [context/*region* (context/region-with context/*region* {:watches setup})]
                      (if form-1?
                        {:form :form-1 :body (apply f args)}
                        (forms/resolve-form #(apply f args))))
@@ -1011,8 +1004,9 @@
     (when-let [entry (get-in @app-state* [:tabs tab-id :views sid])]
       (forms/skip-setup-actions! entry)
       (let [collector (view-collector app-state*)
-            body      (binding [context/*mount-owner*  (view-owner sid)
-                                context/*view-watches* collector]
+            body      (binding [context/*region* (context/region-with context/*region*
+                                                                      {:owner   (view-owner sid)
+                                                                       :watches collector})]
                         (realize ((render-call entry f args))))]
         (update-view-deps! app-state* tab-id sid collector)
         (cond-> body (vector? body) mark-realized)))))
@@ -1068,10 +1062,10 @@
          _                   (when (and existing (not reuse?))
                                (unmount-view! app-state* tab-id sid))
          collector           (view-collector app-state*)
-         path                (or path (conj context/*region-path* sid))
+         path                (or path (conj (context/region-path) sid))
          ;; The view's cursor deps are its own: reading them does not make
          ;; the page depend on them.  Others are added as it watches them.
-         rdp                 (cond-> context/*region-dep-paths*
+         rdp                 (cond-> (context/region-dep-paths)
                                reuse? (into (cursor-dep-path-xf app-state*) (:deps existing)))
          [body action-idx nested-ids rdp]
          (run-region-body path sid
@@ -1081,7 +1075,7 @@
                             ;; Mount in the region, so what setup draws or
                             ;; registers is in it.
                             #((mount-view! app-state* tab-id sid f args epoch collector form-1?)))
-                          {:collector collector
+                          {:watches   collector
                            :dep-paths rdp
                            :owner     (view-owner sid)})
          [entry dep-vals]    (update-view-deps! app-state* tab-id sid collector)
@@ -1114,10 +1108,10 @@
 ;; ---------------------------------------------------------------------------
 
 (defn mount-scoped-id
-  "Build a subview id scoped to the active `*mount-owner*`, so a middleware's
+  "Build a subview id scoped to the current mount owner, so a middleware's
    watches/workers never collide with the leaf page's."
   [prefix tab-id token]
-  (let [owner context/*mount-owner*]
+  (let [owner (context/mount-owner)]
     (if (and owner (not= :page owner))
       (str prefix tab-id "_" (hash owner) "_" token)
       (str prefix tab-id "_" token))))
@@ -1145,7 +1139,7 @@
   ([app-state* tab-id source scope]
    (register-watch! app-state* tab-id source scope nil))
   ([app-state* tab-id source scope dep-vals]
-   (let [owner (when (= :mount scope) context/*mount-owner*)
+   (let [owner (when (= :mount scope) (context/mount-owner))
          sid   (if owner
                  (mount-scoped-id "w_" tab-id (System/identityHashCode source))
                  (str "w_" tab-id "_" (System/identityHashCode source)))]
@@ -1265,7 +1259,7 @@
        (try
          (register-subview! app-state* tab-id sid
                             {:scope    :mount
-                             :owner    context/*mount-owner*
+                             :owner    (context/mount-owner)
                              :resource thread
                              :unmount  (fn [^Thread t] (when t (.interrupt t)))})
          (finally
@@ -1365,10 +1359,10 @@
   [app-state* tab-id session-id key fallback-id user-deps fetch-fn render-fn]
   (let [token        (when (some? key) (key->token key))
         component-id (if token (scoped-id "async_" tab-id token) fallback-id)
-        path         (cond-> context/*region-path* token (conj token))
-        dep-paths    (into context/*region-dep-paths* (cursor-dep-path-xf app-state*) user-deps)
+        path         (cond-> (context/region-path) token (conj token))
+        dep-paths    (into (context/region-dep-paths) (cursor-dep-path-xf app-state*) user-deps)
         store-path   [:tabs tab-id :async component-id]]
-    (binding [context/*region-dep-paths* dep-paths]
+    (binding [context/*region* (context/region-with context/*region* {:dep-paths (volatile! dep-paths)})]
       (let [cell                         (coordinate-async! app-state* tab-id session-id
                                                             store-path user-deps fetch-fn)
             deps                         (into [cell] user-deps)

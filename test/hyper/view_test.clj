@@ -238,8 +238,7 @@
                                                                         :hyper/tab-id     "T"
                                                                         :hyper/app-state  app*}
                                       context/*action-idx*             (atom 0)
-                                      context/*region-path*            []
-                                      context/*view-counter*           (atom 0)
+                                      context/*region*                 (context/root-region)
                                       context/*rendered-actions*       (atom {})
                                       context/*registered-subview-ids* (atom #{})]
                               (subview/realize [:div [v {:key 1}] [v {:key 1}]])))))))

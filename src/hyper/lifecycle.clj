@@ -207,7 +207,7 @@
   (fn [r]
     (vswap! reached* conj slot)
     (forms/skip-setup-actions! stored)
-    (binding [context/*mount-owner* slot]
+    (binding [context/*region* (context/region-with context/*region* {:owner slot})]
       (context/with-active-guard #(render-fn r)))))
 
 (defn- invoke-resolved-layer
@@ -227,7 +227,7 @@
   (let [resolved* (volatile! nil)]
     (fn [r]
       (vswap! reached* conj slot)
-      (binding [context/*mount-owner* slot]
+      (binding [context/*region* (context/region-with context/*region* {:owner slot})]
         (if-let [entry @resolved*]
           (invoke-resolved-layer entry wrap inner-fn r)
           (let [next-fn* (when inner-fn (atom inner-fn))

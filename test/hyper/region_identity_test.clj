@@ -14,7 +14,7 @@
                                                :hyper/app-state  ~app-state*
                                                :hyper/router     nil}
              context/*action-idx*             (atom 0)
-             context/*region-path*            []
+             context/*region*                 (context/root-region)
              context/*rendered-actions*       (atom {})
              context/*registered-subview-ids* (atom #{})]
      ~@body))

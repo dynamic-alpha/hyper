@@ -150,7 +150,7 @@
    view: a change re-renders that view alone, and the watch lives as long as
    the view instance does."
   [source]
-  (if context/*view-watches*
+  (if (context/view-watches)
     (subview/add-view-watch! source)
     (do-watch! source)))
 

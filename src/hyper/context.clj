@@ -13,18 +13,82 @@
 ;; enabling effective brotli streaming compression.
 (def ^:dynamic *action-idx* nil)
 
-;; Ambient key-path of the enclosing keyed regions. A keyed `reactive`/`async`
-;; pushes its key token while rendering its body, so a nested region's `:key`
-;; only has to be unique among its siblings (its id is the full path). Bound to
-;; [] at the root of a full render; restored from the region's stored path on a
-;; partial re-render.
-(def ^:dynamic *region-path* [])
+;; The region whose body is rendering: the page, an h/reactive or h/async
+;; region, or a view.  nil outside a render.  Each region body binds its own
+;; (see `child-region`); a view's setup and a middleware layer bind the same
+;; region with another collector or owner (see `region-with`).
+;;
+;; - :path        key-path of the enclosing keyed regions.  A keyed region adds
+;;                its key token, so a nested region's `:key` only has to be
+;;                unique among its siblings (its id is the full path).
+;; - :scope       names the region, view or page in its views' ids: a view's
+;;                id is its scope plus its :key, or plus its position among
+;;                the scope's unkeyed views.
+;; - :counter     an atom counting those positions.  A partial render of a
+;;                region starts it again in the region's scope, so it numbers
+;;                its views exactly as the full render did.
+;; - :watches     while a view's setup or render runs, the collector (see
+;;                hyper.subview/add-view-watch!) h/watch! adds its source to,
+;;                making it a dep of the view instead of watching it for the
+;;                page.  Else nil.
+;; - :registered  an atom of the ids of the subviews the region registers, at
+;;                any depth (a nested region's are added to its parent's when
+;;                its body finishes).  nil at the root.
+;; - :dep-paths   a volatile of the app-state* cursor paths the region's deps
+;;                and those of the regions enclosing it cover.  Reads at or
+;;                under them re-render the region, so they need not subscribe
+;;                the page.
+;; - :owner       owner of the mount-scoped subviews (h/watch!, h/spawn!)
+;;                registered during setup/mount: `:page` for the leaf route
+;;                handler, `[:mw idx]` for a `:render-middleware` layer, or
+;;                `[:view sid]` for a view.  A leaf page remounts without
+;;                tearing down what an enclosing middleware that stayed
+;;                mounted owns.
+(defrecord Region [path scope counter watches registered dep-paths owner])
 
-;; Owner of mount-scoped subviews (h/watch!, h/spawn!) registered during
-;; setup/mount: `:page` for the leaf route handler, or `[:mw idx]` for a
-;; `:render-middleware` layer.  Allows remounting a leaf page without tearing
-;; down watches/workers owned by an enclosing middleware that stayed mounted.
-(def ^:dynamic *mount-owner* :page)
+(def ^:dynamic *region* nil)
+
+(defn root-region
+  "The region a render starts in: the page."
+  []
+  (->Region [] "page" (atom 0) nil nil (volatile! #{}) :page))
+
+(defn child-region
+  "A region for a body drawn in `parent` (a region or nil): at `path`, its
+   views scoped by `scope`.  `opts`:
+   - :watches    its h/watch! collector (not inherited);
+   - :dep-paths  the cursor paths it covers, instead of `parent`'s;
+   - :owner      its mount owner, instead of `parent`'s."
+  [parent path scope {:keys [watches dep-paths owner]}]
+  (->Region path scope (atom 0) watches (atom #{})
+            (volatile! (or dep-paths (some-> parent :dep-paths deref) #{}))
+            (or owner (:owner parent :page))))
+
+(defn region-with
+  "`region` (the root when nil) with the fields in `m` replaced.  Shares its
+   counter, registered ids and covered paths."
+  [region m]
+  (merge (or region (root-region)) m))
+
+(defn region-path
+  "The current region's path."
+  []
+  (if-let [r *region*] (:path r) []))
+
+(defn region-dep-paths
+  "The cursor paths the current region covers."
+  []
+  (if-let [r *region*] @(:dep-paths r) #{}))
+
+(defn mount-owner
+  "The current mount owner (see `*region*`)."
+  []
+  (if-let [r *region*] (:owner r) :page))
+
+(defn view-watches
+  "The current view's h/watch! collector, or nil outside a view."
+  []
+  (some-> *region* :watches))
 
 ;; Datastar signal values the client sent with the action, during
 ;; action execution.  Bound to a keyword-keyed map by the action handler
@@ -62,20 +126,6 @@
 ;; snapshot instead.
 (def ^:dynamic *page-cursor-values* nil)
 
-;; Views (`[view-fn & args]` in hiccup, see hyper.subview/render-view!).
-;; *view-scope* names the region, view or page whose body is being rendered:
-;; a view's id is its scope plus its :key, or plus its position among the
-;; scope's unkeyed views, counted by *view-counter* (an atom).  Both are
-;; rebound for each region and view body, so a partial render of one numbers
-;; its views exactly as the full render did.
-(def ^:dynamic *view-scope* "page")
-(def ^:dynamic *view-counter* nil)
-
-;; Bound while a view's setup or render runs, to the collector (see
-;; hyper.subview/add-view-watch!) that h/watch! adds its source to, making it a
-;; dep of the view, instead of registering a page-level watch.
-(def ^:dynamic *view-watches* nil)
-
 ;; The ids of the view instances drawn by the current render, so two with
 ;; one :key in a scope are an error even when their elements' ids differ.
 ;; A java.util.Set, added to as each instance renders.
@@ -94,11 +144,6 @@
 (defn plain-fn?
   [f]
   (contains? @plain-fn-classes (.getName (class f))))
-
-;; Set of app-state* cursor full-paths declared in enclosing h/reactive or
-;; h/async :deps.  Reads at or under these paths are already handled by the
-;; enclosing region's partial render and need not subscribe the whole page.
-(def ^:dynamic *region-dep-paths* #{})
 
 (defn- path-covered?
   "True when any path in `dep-paths` is a prefix of `path`."
@@ -119,7 +164,7 @@
   [parent-atom full-path value]
   (when-let [acc *page-cursor-paths*]
     (when (and (identical? parent-atom (:hyper/app-state *request*))
-               (not (path-covered? *region-dep-paths* full-path)))
+               (not (path-covered? (region-dep-paths) full-path)))
       (swap! acc conj full-path)
       (when-let [vals *page-cursor-values*]
         (when-not (contains? @vals full-path)
@@ -269,16 +314,11 @@
 ;; released, and any :unmount run.
 (def ^:dynamic *registered-subview-ids* nil)
 
-;; Bound to (atom #{}) while a region's body renders: the ids of the subviews
-;; it registers, at any depth (a nested region's are added to its parent's
-;; when its body finishes).
-(def ^:dynamic *region-registered* nil)
-
 (defn note-registered!
   "Record subview `sid` as registered by the current render and region."
   [sid]
   (some-> *registered-subview-ids* (swap! conj sid))
-  (some-> *region-registered* (swap! conj sid)))
+  (some-> *region* :registered (swap! conj sid)))
 
 ;; Map of {sid spec} for render-scoped subviews registered during a full
 ;; render, committed to app-state* in a single swap at the end of render-tab.
@@ -302,16 +342,11 @@
   [req app-state*]
   {#'*request*                req
    #'*action-idx*             (atom 0)
-   #'*region-path*            []
+   #'*region*                 (root-region)
    #'*declared-signals*       (atom [])
    #'*rendered-actions*       (atom {})
    #'*page-cursor-paths*      (atom #{})
-   #'*view-scope*             "page"
-   #'*view-counter*           (atom 0)
-   #'*view-watches*           nil
-
    #'*view-instance-ids*      (java.util.concurrent.ConcurrentHashMap/newKeySet)
-   #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    #'*pending-subviews*       (atom {})
    #'*render-guard*           (make-guard (get @app-state* :render-guard :warn))
@@ -325,17 +360,12 @@
   [req]
   {#'*request*                req
    #'*action-idx*             (atom 0)
-   #'*region-path*            []
+   #'*region*                 (root-region)
    #'*declared-signals*       (atom [])
    #'*rendered-actions*       (atom {})
    #'*page-cursor-paths*      (atom #{})
    #'*page-cursor-values*     (atom {})
-   #'*view-scope*             "page"
-   #'*view-counter*           (atom 0)
-   #'*view-watches*           nil
-
    #'*view-instance-ids*      (java.util.concurrent.ConcurrentHashMap/newKeySet)
-   #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    ;; Partial reactive renders have no setup phase — the body is a pure
    ;; render fn, so the guard is active immediately.
