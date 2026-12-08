@@ -193,8 +193,7 @@
 
    Returns the stored spec."
   [app-state* tab-id sid spec]
-  (when-let [acc context/*registered-subview-ids*]
-    (swap! acc conj sid))
+  (context/note-registered! sid)
   (let [spec (-> spec
                  (update :on-change #(or % :partial))
                  (update :scope #(or % :render)))]
@@ -539,15 +538,16 @@
    render's position counter before it ran, and the ids of the subviews it
    registered."
   [path view-scope render-fn]
-  (let [acc        context/*registered-subview-ids*
-        before     (some-> acc deref)
+  (let [registered (atom #{})
         action-idx (some-> context/*action-idx* deref)
-        body       (binding [context/*region-path*  path
-                             context/*view-scope*   view-scope
-                             context/*view-counter* (atom 0)
-                             context/*view-watches* nil]
+        body       (binding [context/*region-path*       path
+                             context/*view-scope*        view-scope
+                             context/*view-counter*      (atom 0)
+                             context/*view-watches*      nil
+                             context/*region-registered* registered]
                      (realize (render-fn)))]
-    [body action-idx (when acc (clojure.set/difference @acc before))]))
+    (some-> context/*region-registered* (swap! into @registered))
+    [body action-idx (when context/*registered-subview-ids* @registered)]))
 
 (defn- cursor-dep-paths
   "Full paths of all `app-state*`-backed Cursors in `deps`."
@@ -1152,8 +1152,7 @@
   ([app-state* tab-id sid session-id worker-fn]
    (spawn-worker! app-state* tab-id sid session-id worker-fn nil))
   ([app-state* tab-id sid session-id worker-fn {:keys [remove-on-exit?]}]
-   (when-let [acc context/*registered-subview-ids*]
-     (swap! acc conj sid))
+   (context/note-registered! sid)
    (when-not (get-subview app-state* tab-id sid)
      (let [req        (context/context-request app-state* tab-id session-id)
            ;; The worker waits until its subview is registered, so removal on

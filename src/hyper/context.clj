@@ -264,6 +264,17 @@
 ;; released, and any :unmount run.
 (def ^:dynamic *registered-subview-ids* nil)
 
+;; Bound to (atom #{}) while a region's body renders: the ids of the subviews
+;; it registers, at any depth (a nested region's are added to its parent's
+;; when its body finishes).
+(def ^:dynamic *region-registered* nil)
+
+(defn note-registered!
+  "Record subview `sid` as registered by the current render and region."
+  [sid]
+  (some-> *registered-subview-ids* (swap! conj sid))
+  (some-> *region-registered* (swap! conj sid)))
+
 ;; Map of {sid spec} for render-scoped subviews registered during a full
 ;; render, committed to app-state* in a single swap at the end of render-tab.
 ;; Bound to (atom {}) in render-bindings; nil during partial renders.

@@ -52,6 +52,12 @@
 
 ### Performance
 
+- Many regions - A render with many `h/reactive`, `h/async` or view regions
+  no longer slows down with the square of their number. Each region compared
+  every region id the render had registered so far to find its own, so a page
+  with 1000 regions took about 50 ms per render, several times longer than it
+  now does.
+
 - Nested regions - A page writes its HTML once. Before, each `h/reactive` or
   `h/async` region also wrote its whole body to HTML for a cache nothing read,
   so content inside N nested regions was escaped N+1 times per render.
