@@ -631,82 +631,111 @@
                            dirty-ids)]
       (remove covered dirty-ids))))
 
+(defn- region-spec
+  "The spec of the region `sid` names: a subview, or the region of view
+   instance `sid`, whose watches enqueue it before its region is
+   registered."
+  [app-state* tab-id sid]
+  (or (get-subview app-state* tab-id sid)
+      (some->> (get-in @app-state* [:tabs tab-id :views sid :html-id])
+               (get-subview app-state* tab-id))))
+
+(defn- render-region
+  "Render region `sid` from its `spec` in a partial render's context.
+   Returns `{:html :drawn :new-deps :dep-vals :page-paths :page-vals}`: its
+   HTML, the subviews it drew, its deps now, the values its old deps had
+   before it rendered, and the cursor paths it read outside any region, with
+   the value each first read returned."
+  [app-state* tab-id sid {:keys [render-fn deps] :as spec}]
+  (when-let [idx (:action-idx spec)]
+    (reset! context/*action-idx* idx))
+  (binding [context/*region* (context/child-region context/*region*
+                                                   (:region-path spec [])
+                                                   (:view-scope spec sid)
+                                                   {:dep-paths (:region-dep-paths spec #{})})]
+    (let [;; What the body reads, as render-reactive! records it.
+          dep-vals   (mapv deref deps)
+          body       (realize (render-fn))
+          drawn      @context/*registered-subview-ids*
+          [_ hiccup] (resolve-region-id sid sid drawn body)
+          sig-attrs  (signal/format-signal-attrs @context/*declared-signals*)]
+      {:html       (c/html (cond-> hiccup sig-attrs (merge-root-attrs sig-attrs)))
+       :drawn      drawn
+       ;; A form-1 view's body may have watched other sources.
+       :new-deps   (get-in @app-state* [:tabs tab-id :views (:instance-id spec) :deps] deps)
+       :dep-vals   dep-vals
+       :page-paths @context/*page-cursor-paths*
+       :page-vals  @context/*page-cursor-values*})))
+
+(defn- commit-region-render!
+  "Store region `sid`'s render (see `render-region`) in its `spec`, add the
+   cursor paths it read outside any region to the page's, catching up any
+   that changed since, and watch its new deps if they changed."
+  [app-state* tab-id sid {:keys [deps] :as spec}
+   {:keys [drawn new-deps dep-vals page-paths page-vals]}]
+  (let [same? (same-deps? deps new-deps)]
+    ;; Reads here are live, so compare with what each first read saw.
+    (watch/catch-up-page-paths!
+      tab-id
+      page-vals
+      (swap-vals! app-state*
+                  (fn [state]
+                    (cond-> (assoc-in state [:tabs tab-id :subviews sid]
+                                      (assoc spec
+                                             :deps       new-deps
+                                             :dep-vals   (when same? dep-vals)
+                                             :html-id    sid
+                                             :nested-ids drawn))
+                      (and (seq page-paths)
+                           (some? (get-in state [:tabs tab-id :page-cursor-paths])))
+                      (update-in [:tabs tab-id :page-cursor-paths] into page-paths))))
+      page-paths)
+    (when-not same?
+      (wire-subview! app-state* tab-id sid))))
+
+(defn- sweep-undrawn!
+  "Remove the render-scoped subviews in `under` (what a region drew before)
+   that are not in `drawn` (what it drew now), and the view instances no
+   region refers to any more."
+  [app-state* tab-id under drawn]
+  (doseq [id    (clojure.set/difference under drawn)
+          :when (= :render (:scope (get-subview app-state* tab-id id)))]
+    (remove-subview! app-state* tab-id id))
+  (unmount-orphan-views! app-state* tab-id))
+
 (defn partial-render
   "Re-render a single render-bearing subview and return the HTML string for a
    targeted Datastar fragment.  Updates the spec, and removes the
    render-scoped subviews its previous render drew that this one did not (see
    `sweep-stale!`).  Returns nil when the subview is no longer registered or
    has no render-fn, or when it is a view that renders the page instead (see
-   `render-view!`).  `sid` may name a view instance, whose watches enqueue
-   it before its region is registered; its region is rendered."
+   `render-view!`).  `sid` may name a view instance; its region is rendered."
   [app-state* tab-id sid]
-  (when-let [{:keys [render-fn deps] :as spec}
-             (or (get-subview app-state* tab-id sid)
-                 (some->> (get-in @app-state* [:tabs tab-id :views sid :html-id])
-                          (get-subview app-state* tab-id)))]
-    (if (:escalate? spec)
+  (when-let [spec (region-spec app-state* tab-id sid)]
+    (cond
+      (:escalate? spec)
       (when-let [trigger-render! (get-in @app-state* [:tabs tab-id :renderer :trigger-render!])]
         (trigger-render!)
         nil)
-      (when render-fn
-        (let [sid        (:html-id spec sid)
-              tab-state  (get-in @app-state* [:tabs tab-id])
-              session-id (:session-id tab-state)
-              req        (context/context-request app-state* tab-id session-id)
-              under      (drawn-under (:subviews tab-state) sid)]
-          (push-thread-bindings (context/partial-render-bindings req))
-          (try
-            (when-let [idx (:action-idx spec)]
-              (reset! context/*action-idx* idx))
-            (binding [context/*region* (context/child-region context/*region*
-                                                             (:region-path spec [])
-                                                             (:view-scope spec sid)
-                                                             {:dep-paths (:region-dep-paths spec #{})})]
-              (let [;; What the body reads, as render-reactive! records it; not
-                  ;; derefed in the swap fn below, which may retry.
-                    dep-vals    (mapv deref deps)
-                    body        (realize (render-fn))
-                  ;; A form-1 view's body may have watched other sources.
-                    new-deps    (get-in @app-state* [:tabs tab-id :views (:instance-id spec) :deps] deps)
-                    drawn       @context/*registered-subview-ids*
-                    [_ hiccup]  (resolve-region-id sid sid drawn body)
-                    sig-attrs   (signal/format-signal-attrs @context/*declared-signals*)
-                    hiccup      (cond-> hiccup sig-attrs (merge-root-attrs sig-attrs))
-                    html        (c/html hiccup)
-                    extra-paths @context/*page-cursor-paths*
-                    version     (actions/record-render! app-state* tab-id
-                                                        {:region  sid
-                                                         :html    html
-                                                         :actions @context/*rendered-actions*})]
-              ;; Reads here are live, so compare with what each first read saw.
-                (watch/catch-up-page-paths!
-                  tab-id
-                  @context/*page-cursor-values*
-                  (swap-vals! app-state*
-                              (fn [state]
-                                (cond-> (assoc-in state [:tabs tab-id :subviews sid]
-                                                  (assoc spec
-                                                         :deps        new-deps
-                                                         :dep-vals    (when (same-deps? deps new-deps)
-                                                                        dep-vals)
-                                                         :html-id     sid
-                                                         :nested-ids  drawn))
-                                  (and (seq extra-paths)
-                                       (some? (get-in state [:tabs tab-id :page-cursor-paths])))
-                                  (update-in [:tabs tab-id :page-cursor-paths] into extra-paths))))
-                  extra-paths)
-                (when-not (same-deps? deps new-deps)
-                  (wire-subview! app-state* tab-id sid))
-                (doseq [id    (clojure.set/difference under drawn)
-                        :when (= :render (:scope (get-subview app-state* tab-id id)))]
-                  (remove-subview! app-state* tab-id id))
-                (unmount-orphan-views! app-state* tab-id)
+
+      (:render-fn spec)
+      (let [sid       (:html-id spec sid)
+            tab-state (get-in @app-state* [:tabs tab-id])
+            req       (context/context-request app-state* tab-id (:session-id tab-state))
+            under     (drawn-under (:subviews tab-state) sid)]
+        (with-bindings* (context/partial-render-bindings req)
+          (fn []
+            (let [{:keys [html drawn] :as result} (render-region app-state* tab-id sid spec)
+                  version                         (actions/record-render! app-state* tab-id
+                                                                          {:region  sid
+                                                                           :html    html
+                                                                           :actions @context/*rendered-actions*})]
+              (commit-region-render! app-state* tab-id sid spec result)
+              (sweep-undrawn! app-state* tab-id under drawn)
               ;; Action ids repeat across renders, so a click in the region
               ;; names this render's version rather than the page's.
-                (cond->> html
-                  version (with-render-version version))))
-            (finally
-              (pop-thread-bindings))))))))
+              (cond->> html
+                version (with-render-version version)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; Dep watches (reference-counted)
@@ -953,7 +982,7 @@
    instance, and return a thunk for its first render.  Sources setup passes
    to h/watch! are its deps for the instance's life, watched now; a form-1
    view's call was its render, so they go to `collector`."
-  [app-state* tab-id sid f args epoch ^ViewCollector collector form-1?]
+  [app-state* tab-id sid f args ^ViewCollector collector form-1?]
   (let [setup      (view-collector app-state* form-1?)
         resolved   (binding [context/*region* (context/region-with context/*region* {:watches setup})]
                      (if form-1?
@@ -969,7 +998,7 @@
     (swap! app-state* assoc-in [:tabs tab-id :views sid]
            (assoc (dissoc resolved :body)
                   :source-fn  f
-                  :epoch      epoch
+                  :epoch      (get-in @app-state* [:tabs tab-id :mount-epoch] 0)
                   :setup-deps setup-deps
                   :deps       setup-deps))
     (if form-1
@@ -1033,6 +1062,32 @@
                            " in one render — :key/:id values must be unique.")
                       {:hyper/region-id sid :hyper/tab-id tab-id})))))
 
+(defn- reusable-instance!
+  "View `f`'s stored instance `sid`, when this render reuses it: it was
+   mounted from `f` since the tab's page last remounted.  Else unmounts any
+   stale instance and returns nil."
+  [app-state* tab-id sid f]
+  (let [tab      (get (get @app-state* :tabs) tab-id)
+        existing (get (get tab :views) sid)]
+    (if (and existing
+             (identical? f (:source-fn existing))
+             (= (:mount-epoch tab 0) (:epoch existing)))
+      existing
+      (when existing
+        (unmount-view! app-state* tab-id sid)
+        nil))))
+
+(defn- register-view-region!
+  "Register the region view instance `entry` drew as subview `spec`, and
+   record its element id on the instance, for partial renders that name the
+   instance."
+  [app-state* tab-id entry {:keys [instance-id html-id] :as spec}]
+  (check-region-unique! tab-id html-id)
+  (when (and entry (not= html-id (:html-id entry)))
+    (swap! app-state* update-in [:tabs tab-id :views instance-id]
+           #(some-> % (assoc :html-id html-id))))
+  (register-subview! app-state* tab-id html-id spec))
+
 (defn render-view!
   "Render the view `v` (`[f & args]`, `f` its fn) during a render, mounting
    or remounting its instance as needed (see the section comment).  Returns
@@ -1053,54 +1108,43 @@
          args                (subvec v 1)
          sid                 (or instance-id (view-id tab-id f (first args)))
          _                   (check-instance-unique! tab-id sid)
-         tab                 (get (get @app-state* :tabs) tab-id)
-         epoch               (:mount-epoch tab 0)
-         existing            (get (get tab :views) sid)
-         reuse?              (and existing
-                                  (identical? f (:source-fn existing))
-                                  (= epoch (:epoch existing)))
-         _                   (when (and existing (not reuse?))
-                               (unmount-view! app-state* tab-id sid))
+         existing            (reusable-instance! app-state* tab-id sid f)
          collector           (view-collector app-state*)
          path                (or path (conj (context/region-path) sid))
          ;; The view's cursor deps are its own: reading them does not make
          ;; the page depend on them.  Others are added as it watches them.
          rdp                 (cond-> (context/region-dep-paths)
-                               reuse? (into (cursor-dep-path-xf app-state*) (:deps existing)))
+                               existing (into (cursor-dep-path-xf app-state*) (:deps existing)))
          [body action-idx nested-ids rdp]
          (run-region-body path sid
-                          (if reuse?
+                          (if existing
                             #(do (forms/skip-setup-actions! existing)
                                  ((render-call existing f args)))
                             ;; Mount in the region, so what setup draws or
                             ;; registers is in it.
-                            #((mount-view! app-state* tab-id sid f args epoch collector form-1?)))
+                            #((mount-view! app-state* tab-id sid f args collector form-1?)))
                           {:watches   collector
                            :dep-paths rdp
                            :owner     (view-owner sid)})
          [entry dep-vals]    (update-view-deps! app-state* tab-id sid collector)
          [html-id hiccup]    (resolve-region-id nil sid nested-ids body)]
-     (check-region-unique! tab-id html-id)
-     (when (and entry (not= html-id (:html-id entry)))
-       (swap! app-state* update-in [:tabs tab-id :views sid]
-              #(some-> % (assoc :html-id html-id))))
-     (register-subview! app-state* tab-id html-id
-                        (cond-> {:render-fn        (partial-render-fn app-state* tab-id sid f args)
-                                 :instance-id      sid
-                                 :view-scope       sid
-                                 :deps             (:deps entry)
-                                 :region-dep-paths rdp
-                                 :html-id          html-id
-                                 :region-path      path
-                                 :action-idx       action-idx
-                                 :nested-ids       nested-ids
-                                 :on-change        :partial
-                                 :scope            :render}
-                          ;; A partial render of the view re-sends its args
-                          ;; as they were, so regions drawn in them would be
-                          ;; stale: it renders the page instead.
-                          (and (not plain-args?) (drawn-content? args)) (assoc :escalate? true)
-                          dep-vals (assoc :dep-vals dep-vals)))
+     (register-view-region! app-state* tab-id entry
+                            (cond-> {:render-fn        (partial-render-fn app-state* tab-id sid f args)
+                                     :instance-id      sid
+                                     :view-scope       sid
+                                     :deps             (:deps entry)
+                                     :region-dep-paths rdp
+                                     :html-id          html-id
+                                     :region-path      path
+                                     :action-idx       action-idx
+                                     :nested-ids       nested-ids
+                                     :on-change        :partial
+                                     :scope            :render}
+                              ;; A partial render of the view re-sends its args
+                              ;; as they were, so regions drawn in them would be
+                              ;; stale: it renders the page instead.
+                              (and (not plain-args?) (drawn-content? args)) (assoc :escalate? true)
+                              dep-vals (assoc :dep-vals dep-vals)))
      (mark-realized hiccup))))
 
 ;; ---------------------------------------------------------------------------
