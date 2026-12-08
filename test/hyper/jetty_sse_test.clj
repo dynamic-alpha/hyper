@@ -133,6 +133,44 @@
         (finally
           (h/stop! stop))))))
 
+(deftest sse-http-render-watch-catches-write-during-first-sse-render
+  (testing "an h/watch! from the HTTP render's form-2 setup is wired before
+            the first SSE render, so a write while that render runs re-renders"
+    (let [port    (free-port)
+          app*    (atom (state/init-state))
+          src     (atom "init")
+          renders (atom 0)
+          handler (h/create-handler
+                    [["/" {:name :home
+                           :get  (fn [_]
+                                   (h/watch! src)
+                                   (fn [_]
+                                     (let [v @src]
+                                       ;; The first SSE render (the second
+                                       ;; render) waits for a write from
+                                       ;; another thread after reading src.
+                                       (when (= 2 (swap! renders inc))
+                                         @(future (reset! src "next")))
+                                       [:div {:id "box"} "v=" v])))}]]
+                    :app-state app*)
+          stop    (h/start! handler {:port port})
+          client  (cookie-client)
+          base    (str "http://localhost:" port)]
+      (try
+        (is (= 200 (.statusCode (GET client (str base "/?tab-id=T")
+                                  (HttpResponse$BodyHandlers/ofString)))))
+        (let [resp                (GET client (str base "/hyper/events?tab-id=T")
+                                    (HttpResponse$BodyHandlers/ofInputStream))
+              {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
+          (try
+            (let [t (wait-until text #(str/includes? % "v=next") 3000)]
+              (is (str/includes? t "v=init") "first SSE render shows the value it read")
+              (is (str/includes? t "v=next") "the write during it re-renders the page"))
+            (finally
+              (stop))))
+        (finally
+          (h/stop! stop))))))
+
 (deftest sse-push-with-brotli-after-initial-render
   (testing "a brotli SSE stream delivers a re-render pushed after the initial paint"
     (let [port    (free-port)

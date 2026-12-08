@@ -68,6 +68,11 @@
 
 ### Bug Fixes
 
+- Watches on first load - A change to a source watched with `h/watch!` in a
+  page's form-2 setup, or to a route `:watches` source, made while the page's
+  first render over the event stream runs now re-renders the page. Before, the
+  change was lost and the page kept the old value.
+
 - Deferred content in regions - Lazy seqs (`for`, `map`), fns, derefs,
   eductions and alias elements in an `h/reactive` or `h/async` body, and fn
   and deref attribute values, are evaluated inside the region, once per

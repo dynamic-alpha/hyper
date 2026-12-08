@@ -187,12 +187,11 @@
                     registered-subview-ids render-version]} render-result]
         ;; Sweep stale render-scoped subviews (reactive regions)
         (subview/sweep-stale! app-state* tab-id registered-subview-ids)
-        ;; Catch-up wiring for subviews registered before this renderer existed
-        ;; (mount-scoped h/watch! in the initial HTTP render's form-2 setup,
-        ;; which does not re-register on SSE renders).  Subviews registered
-        ;; during an SSE render are already wired (render-scoped ones by
-        ;; render-tab's wire-subviews! after its commit, mount-scoped ones by
-        ;; register-subview!), so for them this is a no-op.
+        ;; Safety net: wire any subview still without watches.  Normally a
+        ;; no-op — subviews from the HTTP render are wired at connect (see
+        ;; run-sse-loop!), and those registered during an SSE render by
+        ;; render-tab's wire-subviews! (render-scoped) or register-subview!
+        ;; (mount-scoped).
         (subview/setup-new-watches! app-state* tab-id trigger-render! enqueue-partial!)
         (let [head-event   (render/format-head-update title head-html)
               sig-attrs    (signal/format-signal-attrs declared-signals)
@@ -640,6 +639,14 @@
               (doseq [source (cond-> [component/registry*]
                                (var? head) (conj head))]
                 (subview/register-watch! app-state* tab-id source :tab)))))
+        ;; Wire subviews registered while the tab had no renderer (an h/watch!
+        ;; in the HTTP render's form-2 setup, regions drawn by it) before the
+        ;; first SSE render, so a write while that render runs is caught.
+        ;; A form-2 watch is not registered again, and a :full watch has no
+        ;; dep values to catch up from, so wiring it only after the render
+        ;; would miss such a write.
+        (subview/setup-new-watches! app-state* tab-id trigger-render!
+                                    (:trigger-partial! renderer))
         ;; Kick the initial full render, then run the loop until shutdown/disconnect.
         (rq/enqueue-full-render! render-queue)
         (try
