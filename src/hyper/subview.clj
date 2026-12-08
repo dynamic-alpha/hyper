@@ -787,17 +787,24 @@
 
    A source watched via several paths collapses to a single subview (per mount
    owner) that triggers a full re-render on change and is wired by
-   `setup-new-watches!`."
+   `setup-new-watches!`.
+
+   `dep-vals`, when given, is `[value]`: the source's value when the render
+   that depends on it read it.  Wiring the watch then re-renders if the
+   source has changed since (see `wire-subview!`)."
   ([app-state* tab-id source]
    (register-watch! app-state* tab-id source :mount))
   ([app-state* tab-id source scope]
+   (register-watch! app-state* tab-id source scope nil))
+  ([app-state* tab-id source scope dep-vals]
    (let [owner (when (= :mount scope) context/*mount-owner*)
          sid   (if owner
                  (mount-scoped-id "w_" tab-id (System/identityHashCode source))
                  (str "w_" tab-id "_" (System/identityHashCode source)))]
      (register-subview! app-state* tab-id sid
                         (cond-> {:deps [source] :on-change :full :scope scope}
-                          owner (assoc :owner owner)))
+                          owner    (assoc :owner owner)
+                          dep-vals (assoc :dep-vals dep-vals)))
      sid)))
 
 (defn wire-subview!

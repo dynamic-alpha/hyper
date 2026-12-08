@@ -68,6 +68,11 @@
 
 ### Bug Fixes
 
+- Route watches - A change to a route `:watches` source made while the page
+  renders, such as during the first render after navigating to the route, now
+  re-renders the page. Before, the change was lost and the page kept the old
+  value.
+
 - Watches on first load - A change to a source watched with `h/watch!` in a
   page's form-2 setup, or to a route `:watches` source, made while the page's
   first render over the event stream runs now re-renders the page. Before, the

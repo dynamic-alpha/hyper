@@ -40,13 +40,28 @@
 
    Runs every full render — idempotent and keyed by source identity, so the
    watches are wired by `subview/setup-new-watches!` and torn down on page-view
-   remount (navigation) / tab disconnect, exactly like user `h/watch!`."
-  [app-state* tab-id route-index route]
+   remount (navigation) / tab disconnect, exactly like user `h/watch!`.
+
+   Registered after the page renders, so `before-vals` (from
+   `route-watch-values`, taken before it rendered) are each reference
+   source's value then: a watch wired now catches up on a write that landed
+   in between (see `subview/wire-subview!`)."
+  [app-state* tab-id sources before-vals]
+  (doseq [[source before] (map vector sources before-vals)]
+    (subview/register-watch! app-state* tab-id source :mount
+                             (when (instance? clojure.lang.IRef source) [before]))))
+
+(defn- route-watch-sources
+  [app-state* route-index route]
   (when-let [route-name (:name route)]
-    (doseq [source (routes/find-route-watches route-index
-                                              (get @app-state* :global-watches)
-                                              route-name)]
-      (subview/register-watch! app-state* tab-id source))))
+    (routes/find-route-watches route-index
+                               (get @app-state* :global-watches)
+                               route-name)))
+
+(defn- route-watch-values
+  "The current value of each reference (IRef) source in `sources` (nil for others)."
+  [sources]
+  (mapv #(when (instance? clojure.lang.IRef %) (deref %)) sources))
 
 (defn get-render-fn
   "Get the render function for a tab."
@@ -347,6 +362,8 @@
        (push-thread-bindings (context/render-bindings req app-state*))
        (try
          (let [mw-chain        (resolve-render-middleware app-state* route-index route)
+               watch-sources   (route-watch-sources app-state* route-index route)
+               watch-vals      (route-watch-values watch-sources)
                render-error-fn (get @app-state* :render-error)
                raw-body        (lifecycle/render-page app-state* tab-id render-fn req
                                                       render-error-fn mw-chain)
@@ -354,7 +371,7 @@
                ;; auto-watched :get Var), registered AFTER render-page so they
                ;; survive a remount's mount-scoped teardown.  Idempotent, keyed
                ;; by source identity; wired later by setup-new-watches!.
-               _               (register-route-watches! app-state* tab-id route-index route)]
+               _               (register-route-watches! app-state* tab-id watch-sources watch-vals)]
            ;; Ring response passthrough - render-fn returned a redirect,
            ;; error, or other non-hiccup response; pass it through as-is.
            (if (and (map? raw-body) (:status raw-body))

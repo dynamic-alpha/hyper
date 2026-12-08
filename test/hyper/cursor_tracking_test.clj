@@ -510,3 +510,28 @@
         (subview/partial-render app* tab-id "r_T_r")
         (is (= 0 @fulls))
         (finally (cleanup!))))))
+
+;; ---------------------------------------------------------------------------
+;; Route :watches
+;; ---------------------------------------------------------------------------
+
+(deftest route-watch-catches-write-during-render-that-registers-it
+  (testing "navigating to a route with :watches: a write to the source after
+            the page read it, before the watch is registered, re-renders"
+    (let [src    (atom "init")
+          write? (atom true)
+          page-b (fn [_]
+                   (let [v @src]
+                     (when (compare-and-set! write? true false)
+                       @(future (reset! src "next")))
+                     [:div "v=" v]))
+          {:keys [app* tab-id fulls rerender! cleanup!]}
+          (setup-tab [["/a" {:name :a :get (fn [_] [:div "a"])}]
+                      ["/b" {:name :b :get page-b :watches [src]}]])]
+      (try
+        (state/set-tab-route! app* tab-id {:name :b :path "/b" :path-params {} :query-params {}})
+        (render/register-render-fn! app* tab-id page-b)
+        (reset! fulls 0)
+        (rerender!)
+        (is (= 1 @fulls) "the write re-renders the page")
+        (finally (cleanup!))))))
