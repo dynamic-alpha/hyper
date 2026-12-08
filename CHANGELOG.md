@@ -39,6 +39,10 @@
 
 ### Performance
 
+- Nested regions - A page writes its HTML once. Before, each `h/reactive` or
+  `h/async` region also wrote its whole body to HTML for a cache nothing read,
+  so content inside N nested regions was escaped N+1 times per render.
+
 - Single-commit full renders & nested partial dedup - Full renders now batch
   all `h/reactive` / `h/async` subview registrations, page cursor paths, and
   recorded render actions into a single `app-state*` swap (avoiding $O(R)$
@@ -63,6 +67,16 @@
   render.
 
 ### Bug Fixes
+
+- Deferred content in regions - Lazy seqs (`for`, `map`), fns, derefs,
+  eductions and alias elements in an `h/reactive` or `h/async` body, and fn
+  and deref attribute values, are evaluated inside the region, once per
+  render. A region created in a `for` is now a child of the region around it,
+  so a partial render of the parent removes it when it is no longer drawn. A
+  cursor read in them is covered by the region's deps instead of triggering a
+  full render. An `h/action` or `h/reactive` in a fn child keeps the same id
+  between full and partial renders, and no longer fails with "Duplicate region
+  id". `hyper.test/test-page`'s `:body` shows these evaluated.
 
 - Actions in child reactive regions - An `h/action` (or an `h/expr`
   referencing one) created in a page or parent `h/reactive` region and passed

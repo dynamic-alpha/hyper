@@ -1893,7 +1893,12 @@ etc.) and a body. It:
 3. **On dep change**: re-renders only this component and sends a targeted
    Datastar fragment — no full page re-render
 4. **On full page re-render**: always re-executes the body (since the
-   component may close over parent data that changed) and caches the result
+   component may close over parent data that changed)
+
+Lazy seqs (`for`, `map`), fns, derefs and eductions in the body, and fn and
+deref attribute values, are evaluated inside the region. So `h/action`, nested
+`h/reactive` and cursor reads in them belong to the region, wherever they
+appear.
 
 ```clojure
 ;; The <p> IS the reactive element — no extra div
@@ -1939,7 +1944,7 @@ fallback, which is fine for static layouts.
 
 ### Nesting
 
-Reactive blocks can be nested. Each block caches independently:
+Reactive blocks can be nested. Each block re-renders independently:
 
 ```clojure
 (h/reactive [data*]

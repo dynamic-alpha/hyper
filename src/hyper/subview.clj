@@ -174,7 +174,6 @@
    - :on-change   :partial (default) | :full — what a dep change triggers
    - :scope       :render (default) | :mount — sweep lifetime (see below)
    - :render-fn   thunk returning hiccup (render-bearing subviews)
-   - :cached-html last rendered HTML string (for partial re-render)
    - :html-id     the element id targeted by partial fragments
    - :dep-vals    snapshot of (mapv deref deps) at last render
    - :action-idx  the render's position counter when the body started, so a
@@ -205,15 +204,236 @@
         (wire-subview! app-state* tab-id sid)))
     spec))
 
+;; ---------------------------------------------------------------------------
+;; Realizing region bodies
+;; ---------------------------------------------------------------------------
+;; Evaluate the parts of a hiccup tree that Chassis would otherwise evaluate
+;; while writing HTML.
+;;
+;; Chassis treats lazy seqs, fns, derefs, eductions, alias elements and
+;; custom `Node` types as branches it expands while serializing, and fn and
+;; deref attribute values as values it computes while writing the opening tag.
+;; A region body is written long after the region's bindings are gone (at the
+;; page write, or at the enclosing partial render), so hyper calls in those
+;; nodes (`h/action`, `h/reactive`, cursor reads) would run outside the region
+;; they appear in.
+;;
+;; `realize` walks a tree depth first in Chassis's order and evaluates every
+;; such node now, returning hiccup that Chassis writes to the same HTML
+;; without evaluating anything.  It decides what to evaluate by asking Chassis's
+;; own protocols, so it follows Chassis's rules and any extensions to them
+;; (plain strings, numbers, keywords, booleans and chars are skipped first):
+;;
+;; - children: anything `c/branch?` other than a vector is replaced by a seq
+;;   of its realized `c/children`; alias elements are expanded with
+;;   `c/resolve-alias-element`;
+;; - attribute values: a value whose `AttributeValue` is Chassis's default
+;;   and whose `AttributeValueFragment` is Chassis's `IDeref` or `Fn`
+;;   implementation is evaluated; collections and maps are walked.  Values
+;;   with their own implementation (hyper's signals, `RawExpr`) are left
+;;   alone, since they render themselves when written.
+;;
+;; Subtrees that are unchanged keep their identity.  A subtree whose metadata
+;; has `::realized` is returned as is, so a region's result is not walked
+;; again by the regions around it.  A vector built from such a result
+;; (`conj`, `assoc`) is walked, so what was added to it is evaluated.
+
+(deftype ^:private Evaluated [v]
+  clojure.lang.IDeref
+  (deref [_] v))
+
+(defn- chassis-impl
+  "Chassis's implementation of `protocol` for `class`."
+  [protocol class]
+  (get-in protocol [:impls class]))
+
+(defn- classify
+  "How Chassis writes a value like `x`: `[default-writer? fragment-kind]`.
+   `default-writer?` is true when its `AttributeValue` is Chassis's default,
+   so it is written through `attribute-value-fragment`; `fragment-kind` is
+   :deref, :fn, :coll or :map for Chassis's own implementations of those, and
+   :other otherwise (including types that write themselves, like signals)."
+  [x]
+  (let [f (find-protocol-impl c/AttributeValueFragment x)]
+    [(identical? (find-protocol-impl c/AttributeValue x) (chassis-impl c/AttributeValue Object))
+     (condp identical? f
+       (chassis-impl c/AttributeValueFragment clojure.lang.IDeref)   :deref
+       (chassis-impl c/AttributeValueFragment clojure.lang.Fn)       :fn
+       (chassis-impl c/AttributeValueFragment java.util.Collection)  :coll
+       (chassis-impl c/AttributeValueFragment java.util.Map)         :map
+       :other)]))
+
+;; `find-protocol-impl` walks the class hierarchy on every call, so the answer
+;; is cached per class.  The cache belongs to the protocols' current
+;; implementations, and starts over when either is extended.
+(defonce ^:private class-cache (atom {:av nil :avf nil :classes {}}))
+
+(defn- class-info
+  [x]
+  (let [av    (:impls c/AttributeValue)
+        avf   (:impls c/AttributeValueFragment)
+        cache @class-cache
+        cls   (class x)]
+    (or (when (and (identical? av (:av cache)) (identical? avf (:avf cache)))
+          (get (:classes cache) cls))
+        (let [info (classify x)]
+          (swap! class-cache (fn [cache]
+                               (if (and (identical? av (:av cache)) (identical? avf (:avf cache)))
+                                 (assoc-in cache [:classes cls] info)
+                                 {:av av :avf avf :classes {cls info}})))
+          info))))
+
+(declare realize-fragment)
+
+(defn- plain?
+  "True for values Chassis writes as they are, without evaluating anything.
+   Checked before any protocol lookup, since most nodes and attribute values
+   are plain."
+  [x]
+  (or (nil? x) (string? x) (number? x) (keyword? x) (boolean? x) (char? x)))
+
+(defn- realize-each
+  "Apply `f` to each item of `xs` in order.  Returns the vector of results, or
+   nil when every result is identical to its item (allocating nothing)."
+  [f ^Iterable xs]
+  (let [it (.iterator xs)]
+    (loop [i 0 acc nil]
+      (if (.hasNext it)
+        (let [x (.next it)
+              y (f x)]
+          (cond
+            acc              (recur (inc i) (conj! acc y))
+            (identical? x y) (recur (inc i) nil)
+            :else            (recur (inc i) (conj! (reduce conj! (transient []) (take i xs)) y))))
+        (some-> acc persistent!)))))
+
+(defn- realize-fragment-map
+  "Realize the values of a style-map attribute value that Chassis writes."
+  [m]
+  (reduce-kv (fn [acc k v]
+               (if (c/attribute-key? k)
+                 (let [v' (realize-fragment v)]
+                   (if (identical? v v') acc (assoc acc k v')))
+                 acc))
+             m
+             m))
+
+(defn- realize-fragment
+  "Realize a value that Chassis writes with `attribute-value-fragment`."
+  [v]
+  (if (or (plain? v) (instance? Evaluated v))
+    v
+    (case (second (class-info v))
+      :deref (Evaluated. (.deref ^clojure.lang.IDeref v))
+      :fn    (Evaluated. (v))
+      :coll  (or (realize-each realize-fragment v) v)
+      :map   (if (map? v) (realize-fragment-map v) v)
+      v)))
+
+(defn- realize-attr
+  "Realize an attribute value.  Values with their own `AttributeValue`
+   implementation (booleans, nil, `RawExpr`) write themselves and are left
+   alone."
+  [v]
+  (if (and (not (plain? v)) (first (class-info v)))
+    (realize-fragment v)
+    v))
+
+(defn- realize-attrs
+  "Realize the values of an element's attribute map that Chassis writes."
+  [attrs]
+  (if (map? attrs)
+    (reduce-kv (fn [acc k v]
+                 (if (and (some? v) (c/attribute-key? k))
+                   (let [v' (realize-attr v)]
+                     (if (identical? v v') acc (assoc acc k v')))
+                   acc))
+               attrs
+               attrs)
+    attrs))
+
+(defn- marked?
+  "True when `node` is the very vector `mark-realized` returned.  A vector
+   built from it (`conj`, `assoc`) carries the same metadata but is walked."
+  [node]
+  (when-let [^objects holder (::realized (meta node))]
+    (identical? node (aget holder 0))))
+
+(declare realize*)
+
+(defn- realize-element
+  [v depth]
+  (let [attrs? (c/has-attrs? v)
+        start  (if attrs? 2 1)
+        attrs  (when attrs? (nth v 1))
+        attrs' (realize-attrs attrs)
+        kids   (subvec v start)
+        kids'  (realize-each #(realize* % (inc depth)) kids)]
+    (if (and (identical? attrs attrs') (nil? kids'))
+      v
+      (with-meta (into (cond-> [(nth v 0)] attrs? (conj attrs')) (or kids' kids))
+        (meta v)))))
+
+(defn- realize*
+  [node depth]
+  (when (> depth c/stack-max-depth)
+    (throw (IllegalArgumentException. "Stack max depth exceeded.")))
+  (cond
+    (plain? node)
+    node
+
+    (marked? node)
+    node
+
+    (vector? node)
+    (if (c/element-vector? node)
+      (if (c/alias-element? node)
+        (realize* (c/resolve-alias-element node) (inc depth))
+        (realize-element node depth))
+      (if-let [ys (realize-each #(realize* % (inc depth)) node)]
+        (with-meta ys (meta node))
+        node))
+
+    (seq? node)
+    (if-let [ys (realize-each #(realize* % (inc depth)) node)]
+      (seq ys)
+      node)
+
+    (c/branch? node)
+    (seq (mapv #(realize* % (inc depth)) (c/children node)))
+
+    :else
+    node))
+
+(defn realize
+  "Return `node` with every node and attribute value Chassis would evaluate
+   while writing it evaluated now, in Chassis's order.  See the section
+   comment above."
+  [node]
+  (realize* node 0))
+
+(defn mark-realized
+  "Mark the vector `hiccup` as realized, so `realize` returns it as is.  Only
+   the returned vector is marked: one built from it is walked again, which
+   evaluates only what was added."
+  [hiccup]
+  (let [holder (object-array 1)
+        marked (vary-meta hiccup assoc ::realized holder)]
+    (aset holder 0 marked)
+    marked))
+
 (defn- run-region-body
-  "Run a region's `render-fn` under region path `path` during a render.
-   Returns `[body action-idx nested-ids]`: the body, the render's position
-   counter before it ran, and the ids of the subviews it registered."
+  "Run a region's `render-fn` under region path `path` during a render, and
+   realize its body there (see `realize`), so lazy seqs, fns and derefs
+   in it run inside the region.  Returns `[body action-idx nested-ids]`: the
+   body, the render's position counter before it ran, and the ids of the
+   subviews it registered."
   [path render-fn]
   (let [acc        context/*registered-subview-ids*
         before     (some-> acc deref)
         action-idx (some-> context/*action-idx* deref)
-        body       (binding [context/*region-path* path] (render-fn))]
+        body       (binding [context/*region-path* path]
+                     (realize (render-fn)))]
     [body action-idx (when acc (clojure.set/difference @acc before))]))
 
 (defn- cursor-dep-paths
@@ -232,8 +452,9 @@
    Always re-executes `render-fn` because the body may close over parent data
    (cursor values, fn args, watched snapshots) that changed but is not tracked
    in `deps`.  Injects the subview id onto the returned element (or uses an
-   existing :id), caches the serialized HTML for later partial re-renders, and
-   registers the subview as live.  Returns the hiccup.
+   existing :id) and registers the subview as live.  Returns the realized
+   hiccup, marked so enclosing regions do not walk it again.  The page or an
+   enclosing partial render writes it to HTML once.
 
    Identity resolves as `key` (path-scoped) > the root element's `:id` >
    `fallback-id` (the positional id), and keys the registry and morph anchor
@@ -248,21 +469,19 @@
     (binding [context/*region-dep-paths* dep-paths]
       (let [dep-vals                     (mapv deref deps)
             [body action-idx nested-ids] (run-region-body path render-fn)
-            [id hiccup]                  (resolve-region-id explicit fallback-id nested-ids body)
-            html                         (c/html hiccup)]
+            [id hiccup]                  (resolve-region-id explicit fallback-id nested-ids body)]
         (check-region-unique! tab-id id)
         (register-subview! app-state* tab-id id
                            {:render-fn        render-fn
                             :deps             deps
                             :dep-vals         dep-vals
                             :region-dep-paths dep-paths
-                            :cached-html      html
                             :html-id          id
                             :region-path      path
                             :action-idx       action-idx
                             :nested-ids       nested-ids
                             :on-change        :partial})
-        hiccup))))
+        (mark-realized hiccup)))))
 
 ;; ---------------------------------------------------------------------------
 ;; Partial render (called from the renderer thread for targeted updates)
@@ -297,7 +516,7 @@
 
 (defn partial-render
   "Re-render a single render-bearing subview and return the HTML string for a
-   targeted Datastar fragment.  Updates the cache, and removes the
+   targeted Datastar fragment.  Updates the spec, and removes the
    render-scoped subviews its previous render drew that this one did not (see
    `sweep-stale!`).  Returns nil when the subview is no longer registered or
    has no render-fn."
@@ -314,7 +533,7 @@
             (reset! context/*action-idx* idx))
           (binding [context/*region-path*      (:region-path spec [])
                     context/*region-dep-paths* (:region-dep-paths spec #{})]
-            (let [body         (render-fn)
+            (let [body         (realize (render-fn))
                   drawn        @context/*registered-subview-ids*
                   [_id hiccup] (resolve-region-id sid sid drawn body)
                   sig-attrs    (signal/format-signal-attrs @context/*declared-signals*)
@@ -330,7 +549,6 @@
                        (cond-> (assoc-in state [:tabs tab-id :subviews sid]
                                          (assoc spec
                                                 :dep-vals    (mapv deref deps)
-                                                :cached-html html
                                                 :html-id     sid
                                                 :nested-ids  drawn))
                          (and (seq extra-paths)
@@ -675,7 +893,7 @@
    Coordinates the backing fetch (see `coordinate-async!`), renders the body
    via `(render-fn @cell)` where `@cell` is the status map
    `{:status :loading|:reloading|:ready|:error :result … :error …}`, injects
-   the component id for targeted partial fragments, caches the HTML, and
+   the component id for targeted partial fragments, and
    registers a render-scoped, partial-on-change subview whose deps are
    `[cell & user-deps]`:
 
@@ -704,7 +922,6 @@
             dep-vals                     (mapv deref deps)
             [body action-idx nested-ids] (run-region-body path #(render-fn (first dep-vals)))
             [id hiccup]                  (resolve-region-id component-id component-id nested-ids body)
-            html                         (c/html hiccup)
             _                            (check-region-unique! tab-id id)
             ;; The stored render-fn re-coordinates (so a partial re-render from a
             ;; user-dep change still refetches) then renders the current status.
@@ -717,7 +934,6 @@
                             :deps             deps
                             :dep-vals         dep-vals
                             :region-dep-paths dep-paths
-                            :cached-html      html
                             :html-id          id
                             :region-path      path
                             :action-idx       action-idx
@@ -728,7 +944,7 @@
                                                 (let [{:keys [^Thread thread]} (get-in @app-state* store-path)]
                                                   (when thread (.interrupt thread)))
                                                 (swap! app-state* update-in [:tabs tab-id :async] dissoc component-id))})
-        hiccup))))
+        (mark-realized hiccup)))))
 
 (defn watched-sources
   "The distinct external sources watched via mount-scoped, full-render

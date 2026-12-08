@@ -282,6 +282,28 @@
         (is (= ["r_T_profile"] @partials))
         (finally (cleanup!))))))
 
+(deftest deferred-cursor-reads-in-a-region-trigger-partial-only
+  (doseq [[label body]
+          [["a lazy :class"
+            (fn [sel*] [:ul (for [x [:a :b]] [:li {:class (for [_ [1]] (when (= @sel* x) "on"))} (name x)])])]
+           ["a fn in a :style map"
+            (fn [sel*] [:div {:style {:width (fn [] (str (count (name @sel*)) "px"))}}])]
+           ["a cursor as a child"
+            (fn [sel*] [:span sel*])]
+           ["a fn child"
+            (fn [sel*] [:div (fn [] [:span (name @sel*)])])]]]
+    (testing (str "a cursor read in " label " is covered by the region")
+      (let [{:keys [app* tab-id fulls partials cleanup!]}
+            (setup-tab
+              (fn [_]
+                (let [sel* (h/tab-cursor :sel :a)]
+                  [:main (h/reactive {:key :r} [sel*] (body sel*))])))]
+        (try
+          (swap! app* assoc-in [:tabs tab-id :data :sel] :b)
+          (is (= 0 @fulls))
+          (is (= ["r_T_r"] @partials))
+          (finally (cleanup!)))))))
+
 (deftest async-with-tab-cursor-dep-triggers-partial-only
   (testing "mutating a tab-cursor used only as an h/async dep triggers only a partial render"
     (let [{:keys [app* tab-id fulls partials cleanup!]}

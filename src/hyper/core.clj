@@ -403,7 +403,11 @@
    When any dep changes, only this component re-renders and a targeted Datastar
    fragment is sent — the rest of the page is untouched.  During full page
    re-renders, the body is always re-executed (since it may close over parent
-   data not tracked in deps) and the result is cached for future partial renders.
+   data not tracked in deps).
+
+   Lazy seqs, fns, derefs, eductions and alias elements in the body, and fn and
+   deref attribute values, are evaluated inside the region, so hyper calls in
+   them (`h/action`, nested `h/reactive`, cursor reads) belong to it.
 
    Supports nesting — inner reactive blocks re-execute independently during
    partial renders triggered by their own deps.

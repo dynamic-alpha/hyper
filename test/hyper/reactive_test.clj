@@ -1,6 +1,7 @@
 (ns hyper.reactive-test
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is testing]]
+            [dev.onionpancakes.chassis.core :as c]
             [hyper.core :as h]
             [hyper.protocols :as proto]
             [hyper.render :as render]
@@ -106,8 +107,8 @@
                        [:div (h/reactive [count*] (str "Count: " @count*))])))]
       (is (re-find #"<div id=\"r_test-tab_\d+\" style=\"display: contents\">Count: 0</div>" (:body-html result))))))
 
-(deftest test-reactive-caching
-  (testing "reactive returns cached HTML when deps unchanged"
+(deftest test-reactive-unchanged-deps
+  (testing "a region whose deps are unchanged still renders on a full render"
     (let [counter*  (atom 0)
           render-fn (fn [_req]
                       (swap! counter* inc)
@@ -128,8 +129,7 @@
       (swap! (:app-state r1) assoc-in [:tabs "test-tab" :data :dynamic] 42)
       (let [r2 (ht/test-page render-fn {:app-state (:app-state r1)})]
         (is (str/includes? (:body-html r2) "Dynamic: 42"))
-        ;; Static block should still render (cached HTML is used internally
-        ;; by the reactive component, but the test-page always does a full render)
+        ;; The static block re-runs its body on every full render
         (is (str/includes? (:body-html r2) "Static: hello"))))))
 
 (deftest test-reactive-re-executes-on-full-render
@@ -518,3 +518,73 @@
         (is (= 1 @swaps) "steady-state full render should commit in a single swap! on app-state*")
         (finally
           (remove-watch app* ::count-swaps))))))
+
+;; ---------------------------------------------------------------------------
+;; Region bodies are realized inside the region
+;; ---------------------------------------------------------------------------
+
+(deftest test-nested-regions-escape-an-attribute-once
+  (let [big     (apply str (repeat 100000 "x"))
+        escapes (atom 0)
+        escape  c/escape-attribute-value-fragment
+        page    (fn [_]
+                  (let [c* (h/tab-cursor :c 1)]
+                    (reduce (fn [body _] (h/reactive [c*] [:div body]))
+                            [:div {:data-x big} @c*]
+                            (range 5))))]
+    (with-redefs [c/escape-attribute-value-fragment (fn [s]
+                                                      (when (= big s) (swap! escapes inc))
+                                                      (escape s))]
+      (is (str/includes? (:body-html (ht/test-page page)) big)))
+    (is (= 1 @escapes))))
+
+(deftest test-lazy-child-regions-belong-to-their-parent
+  (let [result   (ht/test-page
+                   (fn [_]
+                     (let [c* (h/tab-cursor :c 1)]
+                       (h/reactive {:key "outer"} [c*]
+                                   [:div
+                                    (for [i (range 2)]
+                                      [:ul (for [j (range 2)]
+                                             (h/reactive {:key [i j]} [c*] [:li i j @c*]))])]))))
+        subviews (get-in @(:app-state result) [:tabs "test-tab" :subviews])
+        children (dissoc subviews "r_test-tab_outer")]
+    (is (= 4 (count children)))
+    (is (= (set (keys children)) (get-in subviews ["r_test-tab_outer" :nested-ids])))
+    (is (every? #(= "outer" (first (:region-path %))) (vals children)))))
+
+(defn- count!
+  "Count a call in a test, outside the render purity lint."
+  [calls]
+  (swap! calls inc))
+
+(deftest test-fn-children-run-once-inside-their-region
+  (let [calls  (atom 0)
+        page   (fn [_]
+                 (let [c* (h/tab-cursor :c 1)]
+                   [:main
+                    (h/reactive {:key "outer"} [c*]
+                                [:div
+                                 (fn []
+                                   (count! calls)
+                                   [:button {:data-on:click (h/action (swap! c* inc))} "Go"])
+                                 (eduction (map (fn [i] (h/reactive {:key i} [c*] [:li i]))) (range 2))])]))
+        result (ht/test-page page)
+        app*   (:app-state result)
+        click  #(re-find #"data-on:click=\"[^\"]*\"" %)]
+    (is (= 1 @calls) "a full render calls the fn once")
+    (is (= 2 (count (get-in @app* [:tabs "test-tab" :subviews "r_test-tab_outer" :nested-ids]))))
+    (let [partial (subview/partial-render app* "test-tab" "r_test-tab_outer")]
+      (is (= 2 @calls) "a partial render calls the fn once")
+      (is (some? (click partial)))
+      (is (= (click (:body-html result)) (click partial))
+          "the action keeps its id between a full and a partial render"))))
+
+(deftest test-signal-attribute-in-a-region-renders-its-name
+  (let [result (ht/test-page
+                 (fn [_]
+                   (let [name* (h/signal :user-name "Al")
+                         c*    (h/tab-cursor :c 1)]
+                     (h/reactive [c*]
+                                 [:input {:data-bind name*}]))))]
+    (is (str/includes? (:body-html result) "data-bind=\"userName\""))))
