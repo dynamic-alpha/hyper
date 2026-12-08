@@ -65,6 +65,11 @@
   with 1000 regions took about 50 ms per render, several times longer than it
   now does.
 
+- Region overhead - Each `h/reactive` or view region costs about 40% less
+  per render. A page with 1000 regions renders in about 3.7 ms instead of
+  6–7 ms. Most of the time went to a reflective call on every dep, and to
+  separate thread bindings for each region's state.
+
 - Nested regions - A page writes its HTML once. Before, each `h/reactive` or
   `h/async` region also wrote its whole body to HTML for a cache nothing read,
   so content inside N nested regions was escaped N+1 times per render.

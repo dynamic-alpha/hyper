@@ -71,18 +71,14 @@
 (def ^:dynamic *view-scope* "page")
 (def ^:dynamic *view-counter* nil)
 
-;; Bound to (atom []) while a view's setup (form-2/3) or body (form-1) runs:
-;; h/watch! adds its source here, making it a dep of the view, instead of
-;; registering a page-level watch.
+;; Bound while a view's setup or render runs, to the collector (see
+;; hyper.subview/add-view-watch!) that h/watch! adds its source to, making it a
+;; dep of the view, instead of registering a page-level watch.
 (def ^:dynamic *view-watches* nil)
-
-;; Bound to (atom {}) while a view renders: the value each source passed to
-;; h/watch! had when watched, before the body read it.  Wiring the view's
-;; watches after the render compares them with the sources' values then.
-(def ^:dynamic *view-dep-vals* nil)
 
 ;; The ids of the view instances drawn by the current render, so two with
 ;; one :key in a scope are an error even when their elements' ids differ.
+;; A java.util.Set, added to as each instance renders.
 (def ^:dynamic *view-instance-ids* nil)
 
 ;; Class names of fns that hiccup calls like ordinary fns when they head a
@@ -313,8 +309,8 @@
    #'*view-scope*             "page"
    #'*view-counter*           (atom 0)
    #'*view-watches*           nil
-   #'*view-dep-vals*          nil
-   #'*view-instance-ids*      (atom #{})
+
+   #'*view-instance-ids*      (java.util.concurrent.ConcurrentHashMap/newKeySet)
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    #'*pending-subviews*       (atom {})
@@ -337,8 +333,8 @@
    #'*view-scope*             "page"
    #'*view-counter*           (atom 0)
    #'*view-watches*           nil
-   #'*view-dep-vals*          nil
-   #'*view-instance-ids*      (atom #{})
+
+   #'*view-instance-ids*      (java.util.concurrent.ConcurrentHashMap/newKeySet)
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    ;; Partial reactive renders have no setup phase — the body is a pure
@@ -369,6 +365,19 @@
      :tab-id     tab-id
      :app-state* app-state*
      :router     (:hyper/router *request*)}))
+
+(defn render-target!
+  "The tab id and app-state atom of the current request, as
+   `[tab-id app-state*]`: what `require-context!` returns, without the
+   session id.  Throws as it does."
+  [caller-name]
+  (let [req *request*]
+    (when-not req
+      (throw (ex-info (str caller-name " called outside request context") {})))
+    (let [app-state* (:hyper/app-state req)]
+      (when-not app-state*
+        (throw (ex-info "No app-state in request" {:request req})))
+      [(:hyper/tab-id req) app-state*])))
 
 (defn context-request
   "Build the hyper request-context map for `tab-id`: :hyper/session-id,

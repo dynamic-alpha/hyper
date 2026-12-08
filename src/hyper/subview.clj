@@ -146,9 +146,16 @@
   "True when dep collections `xs` and `ys` watch the same things, in any order."
   [xs ys]
   (or (identical? xs ys)
-      ;; Usually the same deps in the same order.
+      ;; Usually the same deps in the same order, often the same objects.
       (and (= (count xs) (count ys))
-           (every? true? (map #(= (dep-key %1) (dep-key %2)) xs ys)))
+           (if (and (vector? xs) (vector? ys))
+             (let [n (count xs)]
+               (loop [i 0]
+                 (or (= i n)
+                     (let [x (nth xs i) y (nth ys i)]
+                       (and (or (identical? x y) (= (dep-key x) (dep-key y)))
+                            (recur (inc i)))))))
+             (every? true? (map #(= (dep-key %1) (dep-key %2)) xs ys))))
       (= (set (map dep-key xs)) (set (map dep-key ys)))))
 
 (declare teardown-subview-watches!)
@@ -198,9 +205,9 @@
    Returns the stored spec."
   [app-state* tab-id sid spec]
   (context/note-registered! sid)
-  (let [spec (-> spec
-                 (update :on-change #(or % :partial))
-                 (update :scope #(or % :render)))]
+  (let [spec (cond-> spec
+               (nil? (:on-change spec)) (assoc :on-change :partial)
+               (nil? (:scope spec))     (assoc :scope :render))]
     (if (and context/*pending-subviews* (= :render (:scope spec)))
       (swap! context/*pending-subviews* assoc sid spec)
       (do
@@ -530,7 +537,7 @@
    evaluates only what was added."
   [hiccup]
   (let [holder (object-array 1)
-        marked (vary-meta hiccup assoc ::realized holder)]
+        marked (with-meta hiccup (assoc (meta hiccup) ::realized holder))]
     (aset holder 0 marked)
     marked))
 
@@ -538,30 +545,39 @@
   "Run a region's `render-fn` under region path `path` during a render, and
    realize its body there (see `realize`), so lazy seqs, fns and derefs
    in it run inside the region.  Views in the body are numbered within
-   `view-scope`.  Returns `[body action-idx nested-ids]`: the body, the
-   render's position counter before it ran, and the ids of the subviews it
-   registered."
-  [path view-scope render-fn]
-  (let [registered (atom #{})
-        action-idx (some-> context/*action-idx* deref)
-        body       (binding [context/*region-path*       path
-                             context/*view-scope*        view-scope
-                             context/*view-counter*      (atom 0)
-                             context/*view-watches*      nil
-                             context/*region-registered* registered]
-                     (realize (render-fn)))]
-    (some-> context/*region-registered* (swap! into @registered))
-    [body action-idx (when context/*registered-subview-ids* @registered)]))
+   `view-scope`.  A view's region also binds its h/watch! `collector`, the
+   cursor `dep-paths` it covers and its mount `owner`.  Returns
+   `[body action-idx nested-ids dep-paths]`: the body, the render's position
+   counter before it ran, the ids of the subviews it registered, and the
+   cursor paths it covered when it finished."
+  ([path view-scope render-fn]
+   (run-region-body path view-scope render-fn nil))
+  ([path view-scope render-fn {:keys [collector dep-paths owner]}]
+   (let [registered (atom #{})
+         action-idx (some-> context/*action-idx* deref)
+         dep-paths  (or dep-paths context/*region-dep-paths*)]
+     ;; One frame: a render pushes one per region.
+     (push-thread-bindings {#'context/*region-path*       path
+                            #'context/*view-scope*        view-scope
+                            #'context/*view-counter*      (atom 0)
+                            #'context/*view-watches*      collector
+                            #'context/*region-registered* registered
+                            #'context/*region-dep-paths*  dep-paths
+                            #'context/*mount-owner*       (or owner context/*mount-owner*)})
+     (let [[body dep-paths] (try
+                              (let [body (realize (render-fn))]
+                                [body context/*region-dep-paths*])
+                              (finally (pop-thread-bindings)))]
+       (some-> context/*region-registered* (swap! into @registered))
+       [body action-idx (when context/*registered-subview-ids* @registered) dep-paths]))))
 
-(defn- cursor-dep-paths
-  "Full paths of all `app-state*`-backed Cursors in `deps`."
-  [app-state* deps]
-  (into #{}
-        (keep (fn [d]
-                (when (and (instance? hyper.state.Cursor d)
-                           (identical? (.-parent-atom ^hyper.state.Cursor d) app-state*))
-                  (.-full-path ^hyper.state.Cursor d))))
-        deps))
+(defn- cursor-dep-path-xf
+  "Transducer: the full paths of the `app-state*`-backed Cursors among deps."
+  [app-state*]
+  (keep (fn [d]
+          (when (and (instance? hyper.state.Cursor d)
+                     (identical? (.-parent-atom ^hyper.state.Cursor d) app-state*))
+            (.-full-path ^hyper.state.Cursor d)))))
 
 (defn- reactive-view
   "The view behind h/reactive: watches `deps` and calls `render-fn`."
@@ -591,7 +607,8 @@
                    :app-state*  app-state*
                    :instance-id (if token (scoped-id "r_" tab-id token) fallback-id)
                    :path        (cond-> context/*region-path* token (conj token))
-                   :form-1?     true})))
+                   :form-1?     true
+                   :plain-args? true})))
 
 ;; ---------------------------------------------------------------------------
 ;; Partial render (called from the renderer thread for targeted updates)
@@ -773,10 +790,13 @@
    including any whose region was never committed because its render
    failed."
   [app-state* tab-id]
-  (let [tab  (get-in @app-state* [:tabs tab-id])
-        live (into #{} (keep :instance-id) (vals (:subviews tab)))]
-    (doseq [sid   (keys (:views tab))
-            :when (not (live sid))]
+  (let [{:keys [views subviews]} (get-in @app-state* [:tabs tab-id])
+        orphans                  (into []
+                                       (keep (fn [[sid {:keys [html-id]}]]
+                                               (when-not (= sid (:instance-id (get subviews html-id)))
+                                                 sid)))
+                                       views)]
+    (doseq [sid orphans]
       (unmount-view! app-state* tab-id sid))))
 
 (defn sweep-stale!
@@ -787,10 +807,13 @@
    disconnect).  Then unmounts the view instances no region refers to (see
    `unmount-orphan-views!`)."
   [app-state* tab-id live-ids]
-  (let [render-ids (set (keep (fn [[sid sv]]
-                                (when (= :render (:scope sv)) sid))
-                              (get-in @app-state* [:tabs tab-id :subviews])))]
-    (doseq [sid (clojure.set/difference render-ids live-ids)]
+  (let [stale (into []
+                    (keep (fn [[sid sv]]
+                            (when (and (= :render (:scope sv))
+                                       (not (contains? live-ids sid)))
+                              sid)))
+                    (get-in @app-state* [:tabs tab-id :subviews]))]
+    (doseq [sid stale]
       (remove-subview! app-state* tab-id sid))
     (unmount-orphan-views! app-state* tab-id)))
 
@@ -868,23 +891,35 @@
                 (str "p" (if-let [c context/*view-counter*] (swap! c inc) 0)))]
     (str "v_" tab-id "_" scope "_" token)))
 
-(def ^:private ^:dynamic *view-app-state*
-  "The app-state of the view being rendered, bound by `run-view-body`."
-  nil)
+;; What a view's setup or render passes to h/watch!: the sources, in order,
+;; and, for a render, the value each had when watched.  Bound as
+;; `context/*view-watches*`; used by one thread.
+(deftype ViewCollector [^java.util.ArrayList watches ^java.util.HashMap vals app-state])
+
+(defn- view-collector
+  "A collector for a render, or, with `vals?` false, for setup, whose
+   sources are watched before the view renders."
+  ([app-state*] (view-collector app-state* true))
+  ([app-state* vals?]
+   (ViewCollector. (java.util.ArrayList.) (when vals? (java.util.HashMap.)) app-state*)))
 
 (defn add-view-watch!
   "h/watch! in a view: make `source` a dep of the view being rendered.  A
    cursor's path is covered by the view from here on, so reading it does not
-   make the page depend on it.  During a render (not setup), records the
-   source's value now, before the body reads it."
+   make the page depend on it.  In a render, records the source's value now,
+   before the body reads it."
   [source]
-  (swap! context/*view-watches* conj source)
-  (when-let [vals* context/*view-dep-vals*]
-    (when-not (contains? @vals* source)
-      (swap! vals* assoc source @source)))
-  (when-let [app-state* (or *view-app-state* (:hyper/app-state context/*request*))]
-    (when-let [paths (seq (cursor-dep-paths app-state* [source]))]
-      (set! context/*region-dep-paths* (into context/*region-dep-paths* paths))))
+  (let [^ViewCollector c context/*view-watches*]
+    (.add ^java.util.ArrayList (.-watches c) source)
+    (when (and (instance? Cursor source)
+               (identical? (.-parent-atom ^Cursor source) (.-app-state c)))
+      (let [path (.-full-path ^Cursor source)
+            rdp  context/*region-dep-paths*]
+        (when-not (contains? rdp path)
+          (set! context/*region-dep-paths* (conj rdp path)))))
+    (when-let [^java.util.HashMap vals (.-vals c)]
+      (when-not (.containsKey vals source)
+        (.put vals source @source))))
   nil)
 
 (defn- unmount-view!
@@ -897,27 +932,6 @@
     (teardown-subview-watches! app-state* tab-id sid)
     (forms/run-unmount! entry)
     (teardown-mount-scoped! app-state* tab-id (view-owner sid))))
-
-(defn- mount-view!
-  "Call view `f` for instance `sid`, store the instance, and return the
-   resolved form (see `forms/resolve-form`), or, with `form-1?`, call it as
-   a form-1 view.  Sources passed to h/watch! go to `watches*`; for form-2/3
-   they are setup's deps, kept for the instance's life."
-  [app-state* tab-id sid f args epoch watches* form-1?]
-  (let [resolved   (binding [context/*mount-owner*  (view-owner sid)
-                             context/*view-watches* watches*
-                             *view-app-state*       app-state*]
-                     (if form-1?
-                       {:form :form-1 :body (apply f args)}
-                       (forms/resolve-form #(apply f args))))
-        setup-deps (if (= :form-1 (:form resolved)) [] (vec (distinct @watches*)))]
-    (swap! app-state* assoc-in [:tabs tab-id :views sid]
-           (assoc (dissoc resolved :body)
-                  :source-fn  f
-                  :epoch      epoch
-                  :setup-deps setup-deps
-                  :deps       setup-deps))
-    resolved))
 
 (defn- attach-view-watches!
   "Watch a newly mounted view's deps now, before it first renders, when a
@@ -932,37 +946,7 @@
       (setup-subview-watches! app-state* tab-id sid deps :partial
                               trigger-render! trigger-partial!))))
 
-(def ^:private ^:dynamic *dep-vals-out*
-  "Bound by `render-view!` to a volatile that `run-view-body` sets to the
-   rendered instance's :dep-vals."
-  nil)
-
-(defn- run-view-body
-  "Call `render` (a thunk returning instance `sid`'s body) and realize what
-   it returns, as the view, with the sources passed to h/watch! going to
-   `watches*`.  The instance's deps become setup's plus those.  Sets
-   `*dep-vals-out*` to the values they had when watched, when all of them
-   were.  Returns the realized body."
-  [app-state* tab-id sid watches* render]
-  (let [vals*                    (atom {})
-        body                     (binding [context/*mount-owner*   (view-owner sid)
-                                           context/*view-watches*  watches*
-                                           context/*view-dep-vals* vals*
-                                           *view-app-state*        app-state*]
-                                   (realize (render)))
-        {:keys [setup-deps deps]
-         :as   entry}            (get-in @app-state* [:tabs tab-id :views sid])
-        new-deps                 (vec (distinct (concat setup-deps @watches*)))
-        seen                     @vals*
-        dep-vals                 (when (every? #(contains? seen %) new-deps)
-                                   (mapv seen new-deps))]
-    (when (and entry (not (same-deps? deps new-deps)))
-      (swap! app-state* update-in [:tabs tab-id :views sid]
-             #(some-> % (assoc :deps new-deps))))
-    (some-> *dep-vals-out* (vreset! dep-vals))
-    (if (vector? body) (mark-realized body) body)))
-
-(defn- render-fn-thunk
+(defn- render-call
   "A thunk calling instance `entry`'s render with `args`: its render fn for
    form-2/3, the view fn `f` for form-1."
   [entry f args]
@@ -970,27 +954,68 @@
     #(apply f args)
     #(context/with-active-guard (fn [] (apply (:render-fn entry) args)))))
 
-(defn- rerender-view
-  "Render mounted instance `sid` of view `f` with `args`.  nil when it is no
-   longer mounted."
-  [app-state* tab-id sid f args]
-  (when-let [entry (get-in @app-state* [:tabs tab-id :views sid])]
-    (forms/skip-setup-actions! entry)
-    (run-view-body app-state* tab-id sid (atom []) (render-fn-thunk entry f args))))
+(defn- mount-view!
+  "Mount instance `sid` of view `f`: call it with `args` (as form-1 with
+   `form-1?`, else resolving its form, see `forms/resolve-form`), store the
+   instance, and return a thunk for its first render.  Sources setup passes
+   to h/watch! are its deps for the instance's life, watched now; a form-1
+   view's call was its render, so they go to `collector`."
+  [app-state* tab-id sid f args epoch ^ViewCollector collector form-1?]
+  (let [setup      (view-collector app-state* form-1?)
+        resolved   (binding [context/*view-watches* setup]
+                     (if form-1?
+                       {:form :form-1 :body (apply f args)}
+                       (forms/resolve-form #(apply f args))))
+        form-1     (= :form-1 (:form resolved))
+        setup-deps (if form-1 [] (vec (distinct (.-watches ^ViewCollector setup))))]
+    (when form-1
+      (.addAll ^java.util.ArrayList (.-watches collector)
+               ^java.util.ArrayList (.-watches ^ViewCollector setup))
+      (when-let [vals (.-vals ^ViewCollector setup)]
+        (.putAll ^java.util.HashMap (.-vals collector) vals)))
+    (swap! app-state* assoc-in [:tabs tab-id :views sid]
+           (assoc (dissoc resolved :body)
+                  :source-fn  f
+                  :epoch      epoch
+                  :setup-deps setup-deps
+                  :deps       setup-deps))
+    (if form-1
+      (constantly (:body resolved))
+      (do (attach-view-watches! app-state* tab-id sid setup-deps)
+          (render-call resolved f args)))))
 
-(defn- mount-and-render-view
-  "Mount instance `sid` of view `f` and render it with `args`."
-  [app-state* tab-id sid f args epoch form-1?]
-  (let [watches* (atom [])
-        {:keys [form body] :as resolved}
-        (mount-view! app-state* tab-id sid f args epoch watches* form-1?)]
-    (if (= :form-1 form)
-      ;; The mount call was its first render.
-      (run-view-body app-state* tab-id sid watches* (constantly body))
-      (do (attach-view-watches! app-state* tab-id sid
-                                (get-in @app-state* [:tabs tab-id :views sid :deps]))
-          (run-view-body app-state* tab-id sid (atom [])
-                         (render-fn-thunk resolved f args))))))
+(defn- update-view-deps!
+  "Make instance `sid`'s deps setup's plus what `collector` collected.
+   Returns `[entry dep-vals]`: the instance, and the values its deps had
+   when watched, when all of them were."
+  [app-state* tab-id sid ^ViewCollector collector]
+  (let [{:keys [setup-deps deps] :as entry} (-> @app-state* (get :tabs) (get tab-id) (get :views) (get sid))
+        ^java.util.ArrayList watched        (.-watches collector)
+        new-deps                            (if (and (empty? setup-deps) (<= (.size watched) 1))
+                                              (vec watched)
+                                              (vec (distinct (concat setup-deps watched))))
+        ^java.util.HashMap vals             (.-vals collector)]
+    [(if (and entry (not (same-deps? deps new-deps)))
+       (-> (swap! app-state* update-in [:tabs tab-id :views sid]
+                  #(some-> % (assoc :deps new-deps)))
+           (get :tabs) (get tab-id) (get :views) (get sid))
+       entry)
+     (when (every? #(.containsKey vals %) new-deps)
+       (mapv #(.get vals %) new-deps))]))
+
+(defn- partial-render-fn
+  "The :render-fn of instance `sid`'s region, for its partial renders:
+   renders it with `args` as its own view, and returns the realized body."
+  [app-state* tab-id sid f args]
+  (fn []
+    (when-let [entry (get-in @app-state* [:tabs tab-id :views sid])]
+      (forms/skip-setup-actions! entry)
+      (let [collector (view-collector app-state*)
+            body      (binding [context/*mount-owner*  (view-owner sid)
+                                context/*view-watches* collector]
+                        (realize ((render-call entry f args))))]
+        (update-view-deps! app-state* tab-id sid collector)
+        (cond-> body (vector? body) mark-realized)))))
 
 (defn- drawn-content?
   "True when `x`, a view's args, holds hiccup an enclosing region already
@@ -1008,12 +1033,11 @@
 
 (defn- check-instance-unique!
   [tab-id sid]
-  (when-let [acc context/*view-instance-ids*]
-    (when (contains? @acc sid)
+  (when-let [^java.util.Set acc context/*view-instance-ids*]
+    (when-not (.add acc sid)
       (throw (ex-info (str "Duplicate region id " (pr-str sid)
                            " in one render — :key/:id values must be unique.")
-                      {:hyper/region-id sid :hyper/tab-id tab-id})))
-    (swap! acc conj sid)))
+                      {:hyper/region-id sid :hyper/tab-id tab-id})))))
 
 (defn render-view!
   "Render the view `v` (`[f & args]`, `f` its fn) during a render, mounting
@@ -1021,63 +1045,67 @@
    the realized hiccup, marked so enclosing regions do not walk it again.
 
    `opts` (used by `render-reactive!`):
-   - :instance-id  the instance id, instead of one from scope and key;
-   - :path         the region path for its body, instead of the instance id
-                   added to the enclosing one;
-   - :form-1?      call `f` as a form-1 view whatever it returns;
+   - :instance-id   the instance id, instead of one from scope and key;
+   - :path          the region path for its body, instead of the instance id
+                    added to the enclosing one;
+   - :form-1?       call `f` as a form-1 view whatever it returns;
+   - :plain-args?   its args hold no hiccup (see `drawn-content?`);
    - :tab-id, :app-state*  the render's, when the caller has them."
   ([v f] (render-view! v f nil))
-  ([v f {:keys [instance-id path form-1?] :as opts}]
-   (let [{:keys [tab-id app-state*]} (if (:app-state* opts) opts (context/require-context! "view"))
-         args                        (subvec v 1)
-         sid                         (or instance-id (view-id tab-id f (first args)))
-         _                           (check-instance-unique! tab-id sid)
-         epoch                       (get-in @app-state* [:tabs tab-id :mount-epoch] 0)
-         existing                    (get-in @app-state* [:tabs tab-id :views sid])
-         reuse?                      (and existing
-                                          (identical? f (:source-fn existing))
-                                          (= epoch (:epoch existing)))
-         _                           (when (and existing (not reuse?))
-                                       (unmount-view! app-state* tab-id sid))
-         thunk                       #(rerender-view app-state* tab-id sid f args)
-         path                        (or path (conj context/*region-path* sid))
+  ([v f {:keys [instance-id path form-1? plain-args?] :as opts}]
+   (let [[tab-id app-state*] (if-let [a (:app-state* opts)]
+                               [(:tab-id opts) a]
+                               (context/render-target! "view"))
+         args                (subvec v 1)
+         sid                 (or instance-id (view-id tab-id f (first args)))
+         _                   (check-instance-unique! tab-id sid)
+         tab                 (get (get @app-state* :tabs) tab-id)
+         epoch               (:mount-epoch tab 0)
+         existing            (get (get tab :views) sid)
+         reuse?              (and existing
+                                  (identical? f (:source-fn existing))
+                                  (= epoch (:epoch existing)))
+         _                   (when (and existing (not reuse?))
+                               (unmount-view! app-state* tab-id sid))
+         collector           (view-collector app-state*)
+         path                (or path (conj context/*region-path* sid))
          ;; The view's cursor deps are its own: reading them does not make
          ;; the page depend on them.  Others are added as it watches them.
-         dep-vals-out                (volatile! nil)
-         [body action-idx nested-ids]
-         (binding [*dep-vals-out* dep-vals-out
-                   context/*region-dep-paths*
-                   (into context/*region-dep-paths*
-                         (cursor-dep-paths app-state* (when reuse? (:deps existing))))]
-           ;; Mount in the region, so what setup draws or registers is in it.
-           (run-region-body path sid
-                            (if reuse?
-                              thunk
-                              #(mount-and-render-view app-state* tab-id sid f args
-                                                      epoch form-1?))))
-         {:keys [deps] :as entry}    (get-in @app-state* [:tabs tab-id :views sid])
-         dep-vals                    @dep-vals-out
-         [html-id hiccup]            (resolve-region-id nil sid nested-ids body)]
+         rdp                 (cond-> context/*region-dep-paths*
+                               reuse? (into (cursor-dep-path-xf app-state*) (:deps existing)))
+         [body action-idx nested-ids rdp]
+         (run-region-body path sid
+                          (if reuse?
+                            #(do (forms/skip-setup-actions! existing)
+                                 ((render-call existing f args)))
+                            ;; Mount in the region, so what setup draws or
+                            ;; registers is in it.
+                            #((mount-view! app-state* tab-id sid f args epoch collector form-1?)))
+                          {:collector collector
+                           :dep-paths rdp
+                           :owner     (view-owner sid)})
+         [entry dep-vals]    (update-view-deps! app-state* tab-id sid collector)
+         [html-id hiccup]    (resolve-region-id nil sid nested-ids body)]
      (check-region-unique! tab-id html-id)
      (when (and entry (not= html-id (:html-id entry)))
        (swap! app-state* update-in [:tabs tab-id :views sid]
               #(some-> % (assoc :html-id html-id))))
      (register-subview! app-state* tab-id html-id
-                        (cond-> {:render-fn        thunk
+                        (cond-> {:render-fn        (partial-render-fn app-state* tab-id sid f args)
                                  :instance-id      sid
                                  :view-scope       sid
-                                 :deps             deps
-                                 ;; A partial render of the view re-sends its args
-                                 ;; as they were, so regions drawn in them would be
-                                 ;; stale: it renders the page instead.
-                                 :escalate?        (drawn-content? args)
-                                 :region-dep-paths (into context/*region-dep-paths*
-                                                         (cursor-dep-paths app-state* deps))
+                                 :deps             (:deps entry)
+                                 :region-dep-paths rdp
                                  :html-id          html-id
                                  :region-path      path
                                  :action-idx       action-idx
                                  :nested-ids       nested-ids
-                                 :on-change        :partial}
+                                 :on-change        :partial
+                                 :scope            :render}
+                          ;; A partial render of the view re-sends its args
+                          ;; as they were, so regions drawn in them would be
+                          ;; stale: it renders the page instead.
+                          (and (not plain-args?) (drawn-content? args)) (assoc :escalate? true)
                           dep-vals (assoc :dep-vals dep-vals)))
      (mark-realized hiccup))))
 
@@ -1338,7 +1366,7 @@
   (let [token        (when (some? key) (key->token key))
         component-id (if token (scoped-id "async_" tab-id token) fallback-id)
         path         (cond-> context/*region-path* token (conj token))
-        dep-paths    (into context/*region-dep-paths* (cursor-dep-paths app-state* user-deps))
+        dep-paths    (into context/*region-dep-paths* (cursor-dep-path-xf app-state*) user-deps)
         store-path   [:tabs tab-id :async component-id]]
     (binding [context/*region-dep-paths* dep-paths]
       (let [cell                         (coordinate-async! app-state* tab-id session-id

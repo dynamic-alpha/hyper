@@ -448,11 +448,11 @@
   (let [[opts deps body] (if (map? (first args))
                            [(first args) (second args) (nnext args)]
                            [nil (first args) (next args)])]
-    `(let [{tab-id# :tab-id app-state*# :app-state*} (context/require-context! "reactive")
-           idx#                                      (if context/*action-idx* (swap! context/*action-idx* inc) 0)
-           fallback-id#                              (str "r_" tab-id# "_" idx#)
-           deps#                                     ~deps
-           render-fn#                                (fn [] ~@body)]
+    `(let [[tab-id# app-state*#] (context/render-target! "reactive")
+           idx#                  (if context/*action-idx* (swap! context/*action-idx* inc) 0)
+           fallback-id#          (str "r_" tab-id# "_" idx#)
+           deps#                 ~deps
+           render-fn#            (fn [] ~@body)]
        (subview/render-reactive! app-state*# tab-id# ~(:key opts) fallback-id# deps# render-fn#))))
 
 (defmacro async
