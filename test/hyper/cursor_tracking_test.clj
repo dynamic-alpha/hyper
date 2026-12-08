@@ -172,6 +172,16 @@
         (is (= 1 @fulls))
         (finally (cleanup!)))))
 
+  (testing "cursor read in a lazy :head node (evaluated while writing HTML) triggers full render"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab (fn [_] [:div "ok"])
+                     :head (fn [_] [:meta {:name    "theme"
+                                           :content (fn [] @(h/tab-cursor :theme "light"))}]))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :theme] "dark")
+        (is (= 1 @fulls))
+        (finally (cleanup!)))))
+
   (testing "cursor read inside :render-middleware triggers full render"
     (let [mw (fn [handler]
                (fn [req]

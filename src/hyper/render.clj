@@ -371,6 +371,11 @@
                                  (routes/find-route-title route-index (:name route)))
                    title       (routes/resolve-title title-spec req)
                    head        (resolve-full-head app-state* req)
+                   ;; Serialize the head here too, before the accumulators
+                   ;; are read and the overlay is flushed, so its lazy
+                   ;; nodes read the same snapshot as the body and their
+                   ;; cursor reads are tracked.
+                   head-html   (some-> head c/html)
                    declared    @context/*declared-signals*
                    subview-ids @context/*registered-subview-ids*
                    pending-svs @context/*pending-subviews*
@@ -394,7 +399,7 @@
                                       state)))]
                  (subview/wire-subviews! app-state* tab-id (keys pending-svs))
                  {:title                  title
-                  :head-html              (some-> head c/html)
+                  :head-html              head-html
                   :body-html              body-html
                   :url                    url
                   :declared-signals       declared
