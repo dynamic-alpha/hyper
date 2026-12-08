@@ -359,58 +359,145 @@
   (when-let [^objects holder (::realized (meta node))]
     (identical? node (aget holder 0))))
 
-(declare realize*)
+(defn- marked-or-plain?
+  [node]
+  (or (plain? node) (marked? node)))
 
-(defn- realize-element
-  [v depth]
-  (let [attrs? (c/has-attrs? v)
-        start  (if attrs? 2 1)
-        attrs  (when attrs? (nth v 1))
-        attrs' (realize-attrs attrs)
-        kids   (subvec v start)
-        kids'  (realize-each #(realize* % (inc depth)) kids)]
-    (if (and (identical? attrs attrs') (nil? kids'))
-      v
-      (with-meta (into (cond-> [(nth v 0)] attrs? (conj attrs')) (or kids' kids))
-        (meta v)))))
+(defn- all-done?
+  "True when every item of `xs` from index `start` is plain or marked, so
+   realizing them would return each as is."
+  [xs ^long start]
+  (if (vector? xs)
+    (let [n (count xs)]
+      (loop [i start]
+        (cond
+          (>= i n)                         true
+          (marked-or-plain? (nth xs i))    (recur (inc i))
+          :else                            false)))
+    (let [it (.iterator ^Iterable xs)]
+      (loop []
+        (cond
+          (not (.hasNext it))              true
+          (marked-or-plain? (.next it))    (recur)
+          :else                            false)))))
 
-(defn- realize*
-  [node depth]
-  (when (> depth c/stack-max-depth)
-    (throw (IllegalArgumentException. "Stack max depth exceeded.")))
-  (cond
-    (plain? node)
-    node
+;; `realize` walks the tree with an explicit stack of frames, like Chassis's
+;; own `reduce-tree`, so tree depth is bounded by `c/stack-max-depth` rather
+;; than by the JVM thread stack.  A frame holds a node whose children are
+;; being realized.
 
-    (marked? node)
-    node
+(definterface ^:private IRealizeFrame
+  (nextChild [])
+  (record [y])
+  (finish [])
+  (^long depth []))
 
-    (vector? node)
-    (if (c/element-vector? node)
-      (if (c/alias-element? node)
-        (realize* (c/resolve-alias-element node) (inc depth))
-        (realize-element node depth))
-      (if-let [ys (realize-each #(realize* % (inc depth)) node)]
-        (with-meta ys (meta node))
-        node))
+(def ^:private no-more-children (Object.))
 
-    (seq? node)
-    (if-let [ys (realize-each #(realize* % (inc depth)) node)]
-      (seq ys)
-      node)
+(deftype ^:private RealizeFrame
+         [kind                 ; :element, :vector, :seq or :branch
+          node                 ; the node being realized
+          items                ; its children (a vector, seq or Iterable)
+          ^java.util.Iterator iter
+          ^long node-depth
+          attrs                ; :element — its realized attribute map
+          ^:unsynchronized-mutable acc   ; transient results, nil while all identical
+          ^:unsynchronized-mutable ^long idx ; index of `cur` in `items`
+          ^:unsynchronized-mutable cur]  ; the child being realized
+  IRealizeFrame
+  (nextChild [_]
+    (if (.hasNext iter)
+      (let [child (.next iter)]
+        (set! cur child)
+        (set! idx (inc idx))
+        child)
+      no-more-children))
+  (record [_ y]
+    (cond
+      acc              (set! acc (conj! acc y))
+      (identical? cur y) nil
+      :else            (set! acc (conj! (reduce conj! (transient []) (take idx items)) y)))
+    nil)
+  (finish [_]
+    (let [acc (some-> acc persistent!)]
+      (case kind
+        :element (let [attrs? (c/has-attrs? node)]
+                   (if (and (nil? acc) (or (not attrs?) (identical? attrs (nth node 1))))
+                     node
+                     (with-meta (into (cond-> [(nth node 0)] attrs? (conj attrs))
+                                      (or acc items))
+                       (meta node))))
+        :vector  (if acc (with-meta acc (meta node)) node)
+        :seq     (if acc (seq acc) node)
+        :branch  (seq acc))))
+  (depth [_] node-depth))
 
-    (c/branch? node)
-    (seq (mapv #(realize* % (inc depth)) (c/children node)))
-
-    :else
-    node))
+(defn- frame
+  ^RealizeFrame [kind node items depth attrs]
+  ;; A :branch is always rebuilt, so its results are collected from the start.
+  (RealizeFrame. kind node items (.iterator ^Iterable items) (long depth) attrs
+                 (when (identical? kind :branch) (transient []))
+                 -1
+                 nil))
 
 (defn realize
   "Return `node` with every node and attribute value Chassis would evaluate
    while writing it evaluated now, in Chassis's order.  See the section
    comment above."
   [node]
-  (realize* node 0))
+  (let [stack (java.util.ArrayDeque.)]
+    ;; `x` is a node to enter at `depth` when `enter?`, otherwise the realized
+    ;; form of the top frame's current child (or of the root, when the stack
+    ;; is empty).  Nodes whose children need nothing are returned without a
+    ;; frame.
+    (loop [enter? true x node depth 0]
+      (if enter?
+        (do
+          (when (> depth c/stack-max-depth)
+            (throw (IllegalArgumentException. "Stack max depth exceeded.")))
+          (cond
+            (marked-or-plain? x)
+            (recur false x 0)
+
+            (vector? x)
+            (if (c/element-vector? x)
+              (if (c/alias-element? x)
+                (recur true (c/resolve-alias-element x) (inc depth))
+                (let [attrs? (c/has-attrs? x)
+                      start  (if attrs? 2 1)
+                      attrs  (when attrs? (nth x 1))
+                      attrs' (realize-attrs attrs)]
+                  (if (and (identical? attrs attrs') (all-done? x start))
+                    (recur false x 0)
+                    (do (.push stack (frame :element x (subvec x start) depth attrs'))
+                        (recur false stack 0)))))
+              (if (all-done? x 0)
+                (recur false x 0)
+                (do (.push stack (frame :vector x x depth nil))
+                    (recur false stack 0))))
+
+            (seq? x)
+            (if (all-done? x 0)
+              (recur false x 0)
+              (do (.push stack (frame :seq x x depth nil))
+                  (recur false stack 0)))
+
+            (c/branch? x)
+            (do (.push stack (frame :branch x (c/children x) depth nil))
+                (recur false stack 0))
+
+            :else
+            (recur false x 0)))
+        ;; `stack` itself as `x` means a frame was just pushed: start on its
+        ;; first child rather than recording a result.
+        (if-let [^RealizeFrame f (.peek stack)]
+          (do (when-not (identical? x stack) (.record f x))
+              (let [child (.nextChild f)]
+                (if (identical? child no-more-children)
+                  (do (.pop stack)
+                      (recur false (.finish f) 0))
+                  (recur true child (inc (.depth f))))))
+          x)))))
 
 (defn mark-realized
   "Mark the vector `hiccup` as realized, so `realize` returns it as is.  Only

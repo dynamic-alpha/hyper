@@ -47,6 +47,10 @@
                              lambdaisland/kaocha        {:mvn/version "1.91.1392"}
                              nubank/matcher-combinators {:mvn/version "3.10.0"}
                              io.github.pfeodrippe/wally {:mvn/version "0.0.5"}}
+               ;; The Linux JVM's default thread stack, so tests that depend
+               ;; on stack depth behave as in CI on every OS (macOS gives the
+               ;; main thread a larger one).
+               :jvm-opts    ["-Xss1m"]
                :main-opts   ["-m" "kaocha.runner"]
                :exec-fn     kaocha.runner/exec-fn
                :exec-args   {:randomize? false
