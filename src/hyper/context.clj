@@ -76,6 +76,15 @@
 ;; registering a page-level watch.
 (def ^:dynamic *view-watches* nil)
 
+;; Bound to (atom {}) while a view renders: the value each source passed to
+;; h/watch! had when watched, before the body read it.  Wiring the view's
+;; watches after the render compares them with the sources' values then.
+(def ^:dynamic *view-dep-vals* nil)
+
+;; The ids of the view instances drawn by the current render, so two with
+;; one :key in a scope are an error even when their elements' ids differ.
+(def ^:dynamic *view-instance-ids* nil)
+
 ;; Class names of fns that hiccup calls like ordinary fns when they head a
 ;; vector, instead of mounting them as views (defc's server render fns).
 (defonce plain-fn-classes (atom #{}))
@@ -304,6 +313,8 @@
    #'*view-scope*             "page"
    #'*view-counter*           (atom 0)
    #'*view-watches*           nil
+   #'*view-dep-vals*          nil
+   #'*view-instance-ids*      (atom #{})
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    #'*pending-subviews*       (atom {})
@@ -326,6 +337,8 @@
    #'*view-scope*             "page"
    #'*view-counter*           (atom 0)
    #'*view-watches*           nil
+   #'*view-dep-vals*          nil
+   #'*view-instance-ids*      (atom #{})
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    ;; Partial reactive renders have no setup phase — the body is a pure

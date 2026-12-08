@@ -65,8 +65,10 @@
     (subview/setup-new-watches! app* "T" trigger-render! trigger-partial!)
     body-html))
 
-(defn- view-ids [app*]
-  (set (keys (get-in @app* [:tabs "T" :views]))))
+(defn- view-ids
+  "The ids of tab T's view instances, other than h/reactive regions'."
+  [app*]
+  (set (remove #(str/starts-with? % "r_") (keys (get-in @app* [:tabs "T" :views])))))
 
 (defn- the-view-id [app*]
   (let [ids (view-ids app*)]
@@ -365,14 +367,26 @@
         (swap! app* assoc-in [:tabs "T" :data :x] 1)
         (is (= [(the-view-id app*)] @partials*))))))
 
-(deftest a-roots-own-id-is-kept
-  (let [v      (fn [_] [:input {:id "email"}])
-        [app*] (live-tab (fn [_] [:div [v {}]]))
-        html   (render! app*)
-        sid    (the-view-id app*)]
-    (is (str/includes? html (str "<div id=\"" sid "\" style=\"display: contents\"><input id=\"email\">")))
-    (is (re-find (re-pattern (str "^<div [^>]*id=\"" sid "\"[^>]*><input id=\"email\">"))
-                 (subview/partial-render app* "T" sid)))))
+(deftest a-roots-own-id-is-the-regions-id
+  (let [made             (atom [])
+        v                (fn [_]
+                           (let [src (logged-source 0)]
+                             (swap! made conj src)
+                             (h/watch! src)
+                             (fn [_] [:input {:id "email" :value @src}])))
+        [app* partials*] (live-tab (fn [_] [:div [v {}]]))
+        html             (render! app*)
+        sid              (the-view-id app*)]
+    (is (str/includes? html "<div><input id=\"email\" value=\"0\"></div>"))
+    (testing "the region is registered under the element's id"
+      (is (= sid (get-in @app* [:tabs "T" :subviews "email" :instance-id]))))
+    (testing "the watches attached at mount are handed to the region"
+      (is (= #{"email"} (set (keys (get-in @app* [:tabs "T" :subview-watches]))))))
+    (testing "a change re-renders the region"
+      (set-source! (first @made) 1)
+      (is (= ["email"] @partials*))
+      (is (re-find #"^<input [^>]*id=\"email\"[^>]*value=\"1\""
+                   (subview/partial-render app* "T" "email"))))))
 
 (deftest a-region-passed-in-props-makes-the-view-render-the-page
   (let [made                     (atom [])
@@ -461,6 +475,45 @@
     (is (deref started 2000 false))
     (render! app*)
     (is (not (realized? stopped)) "it keeps running while the view is drawn")
+    (swap! app* assoc-in [:tabs "T" :data :show?] false)
+    (render! app*)
+    (is (deref stopped 2000 false))))
+
+;; ---------------------------------------------------------------------------
+;; h/reactive as a view
+;; ---------------------------------------------------------------------------
+
+#_{:clj-kondo/ignore [:hyper.purity/effect-in-render]}
+(deftest h-watch-in-a-reactive-body-is-a-region-dep
+  (let [src                     (logged-source 0)
+        [app* partials* fulls*] (live-tab (fn [_]
+                                            [:div (h/reactive {:key :r} []
+                                                              (h/watch! src)
+                                                              [:p @src])]))]
+    (render! app*)
+    (is (not-any? #(str/starts-with? % "w_") (keys (get-in @app* [:tabs "T" :subviews]))))
+    (set-source! src 1)
+    (is (= ["r_T_r"] @partials*))
+    (is (zero? @fulls*))))
+
+(deftest a-keyed-regions-root-id-is-kept
+  (let [html (:body-html (ht/test-page
+                           (fn [_] [:div (h/reactive {:key :k} [] [:p {:id "mine"} "x"])])))]
+    (is (= "<div><p id=\"mine\">x</p></div>" html))))
+
+#_{:clj-kondo/ignore [:hyper.purity/effect-in-render]}
+(deftest a-worker-spawned-in-a-reactive-body-stops-with-the-region
+  (let [stopped (promise)
+        [app*]  (live-tab (fn [_]
+                            [:div (when @(h/tab-cursor :show? true)
+                                    (h/reactive {:key :r} []
+                                                (h/spawn! (fn []
+                                                            (try (Thread/sleep 60000)
+                                                                 (catch InterruptedException _
+                                                                   (deliver stopped true)))))
+                                                [:p "r"]))]))]
+    (render! app*)
+    (is (not (realized? stopped)))
     (swap! app* assoc-in [:tabs "T" :data :show?] false)
     (render! app*)
     (is (deref stopped 2000 false))))

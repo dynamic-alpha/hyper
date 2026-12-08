@@ -1886,9 +1886,9 @@ expensive stats section is not re-executed.
 `reactive` takes a vector of deps (any `Watchable` source — atoms, cursors,
 etc.) and a body. It:
 
-1. Resolves the region's identity — an explicit `:key` > the root element's
-   `:id` > a positional fallback — and uses it as both the morph anchor and the
-   server-side registry key
+1. Resolves the region's identity — an explicit `:key`, or else its position —
+   and its element's id, the morph anchor and server-side registry key: the
+   root element's own `:id`, or else one derived from its identity
 2. Registers watches on the deps
 3. **On dep change**: re-renders only this component and sends a targeted
    Datastar fragment — no full page re-render
@@ -2022,6 +2022,9 @@ arg, when it is a map, is its props.
   `:render` as `(render resource & args)`, and `:unmount` when the instance
   goes away.
 
+An `h/reactive` region is a form-1 view that watches its deps and renders its
+body.
+
 ### Watching sources
 
 In a view, `h/watch!` makes the source a dep of the view instead of the page.
@@ -2051,9 +2054,9 @@ An instance keeps its setup and resources until:
 - the page or a render middleware remounts (navigation, or a path parameter
   change). Views in a middleware's output remount too.
 
-The instance's root element gets the instance's id, which is how its partial
-renders find it. A root with an `:id` of its own keeps it, and is wrapped in
-a `display: contents` div that carries the instance id.
+A view's partial renders find it by its root element's id: the root's own
+`:id` if it has one, or else an id hyper gives it. A body that is not a
+single element is wrapped in a `display: contents` div that carries the id.
 
 ### Args from the page
 

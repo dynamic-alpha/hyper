@@ -18,6 +18,13 @@
   `f` with `a` and `b` as one instance of the view (see Features). Before,
   Chassis called `(f)` and rendered `a` and `b` after it. Write `(f)` as its
   own child to keep that. `defc` components are still called as before.
+- `h/reactive` regions are views. `h/watch!` in a region's body makes the
+  source a dep of the region, so a change re-renders the region alone. Before,
+  it watched the source for the page, and a change re-rendered the page. An
+  `h/spawn!` worker started in a region's body stops when the region goes
+  away, instead of when the page does.
+- An `h/reactive` region with a `:key` whose root element has an `:id` keeps
+  that id. Before, an id derived from the key replaced it.
 
 ### Features
 
