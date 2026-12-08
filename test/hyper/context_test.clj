@@ -157,6 +157,28 @@
           (context/flush-overlay! app)
           (is (= 1 (live app :x)) "write lands at flush"))))))
 
+(deftest flush-spends-the-overlay
+  (testing "after a flush the scope reads and writes live state"
+    (let [app (fresh-app)]
+      (with-overlay app
+        (let [x* (state/tab-cursor app tab :x)]
+          (reset! x* 1)
+          (context/flush-overlay! app)
+          (is (nil? (context/current-overlay)) "overlay unbound after flush")
+          (swap! app assoc-in [:tabs tab :data :x] 2)
+          (is (= 2 @x*) "reads see a write made outside the overlay")
+          (reset! x* 3)
+          (is (= 3 (live app :x)) "writes land live instead of in a spent log")))))
+  (testing "an empty log still unbinds the overlay"
+    (let [app (fresh-app)]
+      (with-overlay app
+        (let [x* (state/tab-cursor app tab :x)]
+          (swap! app assoc-in [:tabs tab :data :x] :concurrent)
+          (is (nil? @x*) "the snapshot hides the concurrent write")
+          (context/flush-overlay! app)
+          (is (nil? (context/current-overlay)))
+          (is (= :concurrent @x*) "after the flush the live value is read"))))))
+
 (deftest overlay-read-your-writes
   (testing "reads under the overlay see buffered defaults and writes"
     (let [app (fresh-app)]

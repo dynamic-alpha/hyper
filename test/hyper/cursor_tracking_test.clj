@@ -13,8 +13,10 @@
 
 (defn- setup-tab
   "Create a tab with `routes` (or a single page handler), wire watchers and
-   subviews, perform the initial render, and return a test harness map."
-  [page-or-routes & {:keys [head render-middleware]}]
+   subviews, perform the initial render, and return a test harness map.
+   With `:connect-after-render? true` the initial render runs as an HTTP
+   render, before the renderer and watchers are attached."
+  [page-or-routes & {:keys [head render-middleware connect-after-render?]}]
   (let [app*     (atom (state/init-state))
         routes   (if (fn? page-or-routes)
                    [["/" {:name :home :get page-or-routes}]]
@@ -34,17 +36,22 @@
     (state/get-or-create-tab! app* sess-id tab-id)
     (state/set-tab-route! app* tab-id route-0)
     (render/register-render-fn! app* tab-id (:get (second (first (:routes @app*)))))
-    (swap! app* assoc-in [:tabs tab-id :renderer]
-           {:trigger-render!  trig!
-            :trigger-partial! part!})
-    (watch/setup-watchers! app* tab-id trig! (fn []))
-    (let [rerender! (fn []
+    (let [connect!  (fn []
+                      (swap! app* assoc-in [:tabs tab-id :renderer]
+                             {:trigger-render!  trig!
+                              :trigger-partial! part!})
+                      (watch/setup-watchers! app* tab-id trig! (fn [])))
+          rerender! (fn []
                       (let [sid (get-in @app* [:tabs tab-id :session-id])
                             res (render/render-tab app* sid tab-id)]
                         (subview/sweep-stale! app* tab-id (:registered-subview-ids res))
                         (subview/setup-new-watches! app* tab-id trig! part!)
                         res))]
-      (rerender!)
+      (if connect-after-render?
+        (do (render/render-tab app* sess-id tab-id)
+            (connect!))
+        (do (connect!)
+            (rerender!)))
       (reset! fulls 0)
       (reset! partials [])
       {:app*      app*
@@ -322,6 +329,44 @@
         (reset! partials [])
         (swap! app* assoc-in [:tabs tab-id :data :q] "next")
         (is (= 0 @fulls) "tab-cursor used only as h/async dep should not trigger full render")
+        (is (some #{"async_T_search"} @partials))
+        (finally (cleanup!))))))
+
+(defn- async-settled?
+  "Wait up to 2s for every h/async cell in `tab-id` to be :ready."
+  [app* tab-id]
+  (let [deadline (+ (System/currentTimeMillis) 2000)]
+    (loop []
+      (let [cells (keep :cell (vals (get-in @app* [:tabs tab-id :async])))]
+        (cond
+          (and (seq cells) (every? #(= :ready (:status @%)) cells)) true
+          (> (System/currentTimeMillis) deadline)                   false
+          :else                                                    (do (Thread/sleep 5) (recur)))))))
+
+(deftest async-dep-written-during-first-sse-render-triggers-partial
+  (testing "a write to an h/async dep during the first SSE render enqueues a partial"
+    (let [renders (atom 0)
+          write!  (atom (fn []))
+          {:keys [app* tab-id fulls partials rerender! cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [q* (h/tab-cursor :q "init")]
+                (when (= 2 (swap! renders inc))
+                  @(future (@write!)))
+                [:div
+                 (h/async {:key :search} [q*]
+                          (str "res:" @q*)
+                          {:keys [status result]}
+                          [:span (name status) ":" result])]))
+            :connect-after-render? true)]
+      (try
+        ;; Wait for the HTTP render's fetch to land.  If it landed during the
+        ;; SSE render instead, the cell change alone would fire the partial
+        ;; and the test would pass without the dep write being caught.
+        (is (async-settled? app* tab-id) "initial fetch settled")
+        (reset! write! #(swap! app* assoc-in [:tabs tab-id :data :q] "next"))
+        (rerender!)
+        (is (= 0 @fulls))
         (is (some #{"async_T_search"} @partials))
         (finally (cleanup!))))))
 

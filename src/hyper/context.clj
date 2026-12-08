@@ -172,8 +172,11 @@
    judged, and reaction writes are applied rather than dropped, so they are
    not render effects.  Throws when the log keeps growing past
    `max-flush-phases` (a non-converging write cycle).  A write to a session
-   that no longer exists is dropped with a warning.  No-op when nothing
-   was recorded, or the calling thread doesn't own the overlay."
+   that no longer exists is dropped with a warning.  Afterwards the overlay
+   is unbound for the rest of the enclosing binding (even when nothing was
+   recorded), so later reads see live state and later writes are not lost
+   to a log that is never replayed.  No-op when the calling thread doesn't
+   own the overlay."
   [app-state*]
   (when-let [{:keys [ops*]} (current-overlay)]
     (binding [*render-guard* nil]
@@ -196,7 +199,11 @@
                          :id    :hyper.warn/session-cursor-write-dropped
                          :data  {:hyper/session-id (second path) :hyper/path path}
                          :msg   "Session cursor write to a session that no longer exists was dropped"})))
-            (recur (count ops) (inc phase))))))))
+            (recur (count ops) (inc phase))))))
+    ;; The overlay is spent: its snapshot is stale and its log is never
+    ;; replayed again.  Unbind it so code after the flush (e.g. wiring
+    ;; subview watches) reads and writes the live atom.
+    (set! *state-overlay* nil)))
 
 ;; The :as name of the currently executing action, or nil when outside
 ;; an action context or when the action was not given an :as name.

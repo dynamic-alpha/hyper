@@ -190,8 +190,9 @@
         ;; Catch-up wiring for subviews registered before this renderer existed
         ;; (mount-scoped h/watch! in the initial HTTP render's form-2 setup,
         ;; which does not re-register on SSE renders).  Subviews registered
-        ;; during an SSE render are already wired by register-subview!, so for
-        ;; them this is a no-op.
+        ;; during an SSE render are already wired (render-scoped ones by
+        ;; render-tab's wire-subviews! after its commit, mount-scoped ones by
+        ;; register-subview!), so for them this is a no-op.
         (subview/setup-new-watches! app-state* tab-id trigger-render! enqueue-partial!)
         (let [head-event   (render/format-head-update title head-html)
               sig-attrs    (signal/format-signal-attrs declared-signals)
