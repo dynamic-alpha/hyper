@@ -446,6 +446,17 @@
         (is (= 0 @fulls))
         (finally (cleanup!)))))
 
+  (testing "a defaulted cursor created for the first time, with no concurrent write"
+    (let [renders (atom 0)
+          {:keys [fulls rerender! cleanup!]}
+          (setup-tab (fn [_]
+                       [:div (when (>= (swap! renders inc) 2)
+                               @(h/tab-cursor :d "default"))]))]
+      (try
+        (rerender!)
+        (is (= 0 @fulls))
+        (finally (cleanup!)))))
+
   (testing "a render that writes the value it read"
     (let [renders (atom 0)
           {:keys [fulls rerender! cleanup!]}
@@ -471,12 +482,31 @@
                  (h/reactive {:key :r} [a*]
                              [:span (str @a*)
                               (when (= 1 @a*)
-                                (when-let [w @write!] @(future (w)))
-                                @c*)])])))]
+                                ;; Partial renders read live state, so the
+                                ;; write must land after the read to be missed.
+                                (let [c @c*]
+                                  (when-let [w @write!] @(future (w)))
+                                  c))])])))]
       (try
         (swap! app* assoc-in [:tabs tab-id :data :a] 1)
         (is (= ["r_T_r"] @partials) "the dep write queued a partial")
         (reset! write! #(swap! app* assoc-in [:tabs tab-id :data :c] "next"))
         (subview/partial-render app* tab-id "r_T_r")
         (is (= 1 @fulls) "the missed write re-renders the page once")
+        (finally (cleanup!))))))
+
+(deftest partial-render-creating-a-defaulted-page-cursor-does-not-full-render
+  (testing "a region creates a defaulted non-dep cursor in a partial render, with no concurrent write"
+    (let [{:keys [app* tab-id fulls cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [a* (h/tab-cursor :a 0)]
+                [:div
+                 (h/reactive {:key :r} [a*]
+                             [:span (str @a*)
+                              (when (= 1 @a*) @(h/tab-cursor :d "default"))])])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :a] 1)
+        (subview/partial-render app* tab-id "r_T_r")
+        (is (= 0 @fulls))
         (finally (cleanup!))))))

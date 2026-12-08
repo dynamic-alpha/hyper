@@ -610,8 +610,7 @@
   [app-state* tab-id sid]
   (when-let [{:keys [render-fn deps] :as spec} (get-subview app-state* tab-id sid)]
     (when render-fn
-      (let [seen       @app-state*
-            tab-state  (get-in seen [:tabs tab-id])
+      (let [tab-state  (get-in @app-state* [:tabs tab-id])
             session-id (:session-id tab-state)
             req        (context/context-request app-state* tab-id session-id)
             under      (drawn-under (:subviews tab-state) sid)]
@@ -632,12 +631,10 @@
                                                        {:region  sid
                                                         :html    html
                                                         :actions @context/*rendered-actions*})]
-              ;; Reads here are live, so `seen` (taken before the body ran)
-              ;; is a conservative stand-in for the values it read: a write
-              ;; between the two costs an extra full render, never a lost one.
+              ;; Reads here are live, so compare with what each first read saw.
               (watch/catch-up-page-paths!
                 tab-id
-                seen
+                @context/*page-cursor-values*
                 (swap-vals! app-state*
                             (fn [state]
                               (cond-> (assoc-in state [:tabs tab-id :subviews sid]

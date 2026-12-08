@@ -390,7 +390,8 @@
                (context/flush-overlay! app-state*)
                ;; The overlay's shadow state is what the page was rendered
                ;; from (read after the flush, so it includes reaction writes).
-               (let [seen (some-> overlay :state* deref)
+               (let [shadow (some-> overlay :state* deref)
+                     seen   (when shadow #(get-in shadow %))
                      [_ state :as commit]
                      (swap-vals! app-state*
                                  (fn [state]

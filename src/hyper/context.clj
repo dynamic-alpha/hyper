@@ -55,6 +55,13 @@
 ;; render-bindings and partial-render-bindings.
 (def ^:dynamic *page-cursor-paths* nil)
 
+;; Map of each path in *page-cursor-paths* to the value its first read
+;; returned.  Bound to (atom {}) in partial-render-bindings only: a partial
+;; render reads live state, so this is what it saw (see
+;; hyper.watch/catch-up-page-paths!).  A full render reads its overlay's
+;; snapshot instead.
+(def ^:dynamic *page-cursor-values* nil)
+
 ;; Set of app-state* cursor full-paths declared in enclosing h/reactive or
 ;; h/async :deps.  Reads at or under these paths are already handled by the
 ;; enclosing region's partial render and need not subscribe the whole page.
@@ -74,12 +81,16 @@
 (defn record-cursor-read!
   "Record `full-path` in `*page-cursor-paths*` when rendering and reading a
    cursor backed by the active request's `app-state*`, unless covered by an
-   enclosing region's `:deps`."
-  [parent-atom full-path]
+   enclosing region's `:deps`, and its first `value` in
+   `*page-cursor-values*` when that is bound."
+  [parent-atom full-path value]
   (when-let [acc *page-cursor-paths*]
     (when (and (identical? parent-atom (:hyper/app-state *request*))
                (not (path-covered? *region-dep-paths* full-path)))
-      (swap! acc conj full-path))))
+      (swap! acc conj full-path)
+      (when-let [vals *page-cursor-values*]
+        (when-not (contains? @vals full-path)
+          (swap! vals assoc full-path value))))))
 
 ;; State overlay for cursor read/write indirection.
 ;;
@@ -269,6 +280,7 @@
    #'*declared-signals*       (atom [])
    #'*rendered-actions*       (atom {})
    #'*page-cursor-paths*      (atom #{})
+   #'*page-cursor-values*     (atom {})
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    ;; Partial reactive renders have no setup phase — the body is a pure
