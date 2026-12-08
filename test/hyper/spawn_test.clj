@@ -130,9 +130,11 @@
 
 (deftest test-navigation-interrupts-worker
   (testing "navigating away (page-view remount) interrupts the worker"
-    (let [interrupted (promise)
+    (let [started     (promise)
+          interrupted (promise)
           page-a      (fn [_req]
                         (h/spawn! (fn []
+                                    (deliver started true)
                                     (try (Thread/sleep 60000)
                                          (catch InterruptedException _
                                            (deliver interrupted true)))))
@@ -149,6 +151,10 @@
       (render/render-tab app-state* "s" "t")
       (is (= 1 (count (get-in @app-state* [:tabs "t" :subviews])))
           "worker registered when /a renders")
+      ;; Wait for the worker body to start: an interrupt that lands before it
+      ;; does cancels the worker without running it, so `interrupted` would
+      ;; never be delivered.
+      (is (true? (deref started 1000 :timeout)) "worker started")
 
       ;; Navigate to /b — different handler identity => page-view remount.
       (state/set-tab-route! app-state* "t"
