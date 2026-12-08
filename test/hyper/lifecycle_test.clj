@@ -4,6 +4,7 @@
             [hyper.core :as h]
             [hyper.lifecycle :as lifecycle]
             [hyper.render :as render]
+            [hyper.render.error :as render.error]
             [hyper.server :as server]
             [hyper.state :as state]
             [hyper.subview :as subview]
@@ -751,3 +752,25 @@
       (let [r (ht/test-page page (assoc opts :cursors {:session {:user nil}}))]
         (is (= 302 (:status r)))
         (is (= [:inner-mount :page-mount :page-unmount :inner-unmount] @events))))))
+
+(deftest form-2-setup-actions-keep-their-ids
+  (testing "an action made in form-2 setup and one made in the render fn keep
+            distinct ids on later renders, when setup does not run"
+    (let [ids  #(map second (re-seq #"hyperAction\(&apos;([^&]+)&apos;" %))
+          app* (atom (assoc (state/init-state) :render-error render.error/minimal))]
+      (state/get-or-create-tab! app* "S" "T")
+      (doseq [[form page]
+              {:form-2 (fn [_]
+                         (let [setup-act (h/action nil)]
+                           (fn [_] [:div [:button {:data-on:click setup-act}]
+                                    [:button {:data-on:click (h/action nil)}]])))
+               :form-3 (fn [_]
+                         (h/view {:mount  (fn [] (h/action nil))
+                                  :render (fn [setup-act _]
+                                            [:div [:button {:data-on:click setup-act}]
+                                             [:button {:data-on:click (h/action nil)}]])}))}]
+        (testing (name form)
+          (render/register-render-fn! app* "T" page)
+          (let [first-ids (ids (:body-html (render/render-tab app* "S" "T")))]
+            (is (= 2 (count (distinct first-ids))))
+            (is (= first-ids (ids (:body-html (render/render-tab app* "S" "T")))))))))))

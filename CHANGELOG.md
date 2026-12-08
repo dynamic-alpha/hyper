@@ -68,6 +68,11 @@
 
 ### Bug Fixes
 
+- Setup actions - An `h/action` made in a form-2 page's setup (or a form-3
+  `:mount`) keeps its own id on later renders. Before, the first action the
+  render fn made took the same id from the second render on, so clicking
+  either button could run the other's action.
+
 - Route watches - A change to a route `:watches` source made while the page
   renders, such as during the first render after navigating to the route, now
   re-renders the page. Before, the change was lost and the page kept the old

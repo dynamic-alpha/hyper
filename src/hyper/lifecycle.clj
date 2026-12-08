@@ -159,6 +159,27 @@
   (swap! app-state* update-in [:tabs tab-id] dissoc :page-view :mw-views)
   nil)
 
+(defn- action-count
+  "The active render's action position counter, or nil outside a render."
+  []
+  (some-> context/*action-idx* deref))
+
+(defn- setup-actions
+  "How many action positions setup took: the counter's advance from
+   `before`, or 0 outside a render."
+  [before]
+  (if-let [after (action-count)] (- after (or before after)) 0))
+
+(defn- skip-setup-actions!
+  "Advance the action counter past the positions `stored`'s setup took when
+   it mounted.  Actions get positional ids, so a later render of a form-2/3
+   render fn, which runs without its setup, numbers its actions as the first
+   render did instead of reusing the ids of the setup's actions."
+  [stored]
+  (let [n (:setup-actions stored 0)]
+    (when (and (pos? n) context/*action-idx*)
+      (swap! context/*action-idx* + n))))
+
 (defn- resolve-layer!
   "Call `f` on `req` under a fresh deferred render guard, detect form-1/2/3,
    commit via `commit!`, and return the rendered result.
@@ -167,20 +188,23 @@
    Form-1 effects are forwarded to the outer guard so they are flushed after
    the error boundary returns.  Form-2/3 render fns run under an active guard."
   [f req commit!]
-  (let [[raw local-guard] (context/run-with-deferred-guard #(f req))]
+  (let [before            (action-count)
+        [raw local-guard] (context/run-with-deferred-guard #(f req))
+        setup-n           (setup-actions before)]
     (cond
       (view? raw)
       (let [resource (run-mount raw)
             render'  (fn [r'] ((:render raw) resource r'))]
-        (commit! {:form      :form-3
-                  :render-fn render'
-                  :resource  resource
-                  :unmount   (:unmount raw)})
+        (commit! {:form          :form-3
+                  :setup-actions (setup-actions before)
+                  :render-fn     render'
+                  :resource      resource
+                  :unmount       (:unmount raw)})
         (context/with-active-guard #(render' req)))
 
       (fn? raw)
       (do
-        (commit! {:form :form-2 :render-fn raw})
+        (commit! {:form :form-2 :render-fn raw :setup-actions setup-n})
         (context/with-active-guard #(raw req)))
 
       :else
@@ -229,11 +253,12 @@
 
 (defn- reuse-layer-fn
   "Build the `(fn [req] ...)` for an already-mounted form-2/3 layer."
-  [reached* slot {:keys [render-fn next-fn*]} inner-fn]
+  [reached* slot {:keys [render-fn next-fn*] :as stored} inner-fn]
   (when next-fn*
     (reset! next-fn* inner-fn))
   (fn [r]
     (vswap! reached* conj slot)
+    (skip-setup-actions! stored)
     (binding [context/*mount-owner* slot]
       (context/with-active-guard #(render-fn r)))))
 
