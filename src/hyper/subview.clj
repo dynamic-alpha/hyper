@@ -620,7 +620,10 @@
             (reset! context/*action-idx* idx))
           (binding [context/*region-path*      (:region-path spec [])
                     context/*region-dep-paths* (:region-dep-paths spec #{})]
-            (let [body         (realize (render-fn))
+            (let [;; What the body reads, as render-reactive! records it; not
+                  ;; derefed in the swap fn below, which may retry.
+                  dep-vals     (mapv deref deps)
+                  body         (realize (render-fn))
                   drawn        @context/*registered-subview-ids*
                   [_id hiccup] (resolve-region-id sid sid drawn body)
                   sig-attrs    (signal/format-signal-attrs @context/*declared-signals*)
@@ -639,7 +642,7 @@
                             (fn [state]
                               (cond-> (assoc-in state [:tabs tab-id :subviews sid]
                                                 (assoc spec
-                                                       :dep-vals    (mapv deref deps)
+                                                       :dep-vals    dep-vals
                                                        :html-id     sid
                                                        :nested-ids  drawn))
                                 (and (seq extra-paths)

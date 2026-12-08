@@ -535,3 +535,23 @@
         (rerender!)
         (is (= 1 @fulls) "the write re-renders the page")
         (finally (cleanup!))))))
+
+(deftest partial-render-records-the-dep-values-its-body-read
+  (testing "a dep written while a partial render runs: :dep-vals is what the body read"
+    (let [write? (atom false)
+          {:keys [app* tab-id cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [a* (h/tab-cursor :a 0)]
+                [:div
+                 (h/reactive {:key :r} [a*]
+                             (let [a @a*]
+                               (when (compare-and-set! write? true false)
+                                 @(future (reset! a* 2)))
+                               [:span (str a)]))])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :a] 1)
+        (reset! write? true)
+        (subview/partial-render app* tab-id "r_T_r")
+        (is (= [1] (:dep-vals (subview/get-subview app* tab-id "r_T_r"))))
+        (finally (cleanup!))))))
