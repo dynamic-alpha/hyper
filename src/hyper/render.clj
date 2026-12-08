@@ -11,6 +11,7 @@
             [hyper.routes :as routes]
             [hyper.subview :as subview]
             [hyper.utils :as utils]
+            [hyper.watch :as watch]
             [taoensso.telemere :as t]))
 
 (defn- resolve-render-middleware
@@ -381,22 +382,28 @@
                    pending-svs @context/*pending-subviews*
                    page-paths  @context/*page-cursor-paths*
                    render-info {:html    body-html
-                                :actions @context/*rendered-actions*}]
+                                :actions @context/*rendered-actions*}
+                   overlay     (context/current-overlay)]
                ;; Flush default-value inits and any other cursor writes
                ;; from the overlay to the live atom, then commit subviews,
                ;; page cursor paths, and render actions in a single swap.
                (context/flush-overlay! app-state*)
-               (let [state (swap! app-state*
-                                  (fn [state]
-                                    (if (contains? (:tabs state) tab-id)
-                                      (update-in state [:tabs tab-id]
-                                                 (fn [tab]
-                                                   (-> tab
-                                                       (cond-> (seq pending-svs)
-                                                         (update :subviews merge pending-svs))
-                                                       (assoc :page-cursor-paths page-paths)
-                                                       (update :renders actions/record-render-in render-info))))
-                                      state)))]
+               ;; The overlay's shadow state is what the page was rendered
+               ;; from (read after the flush, so it includes reaction writes).
+               (let [seen (some-> overlay :state* deref)
+                     [_ state :as commit]
+                     (swap-vals! app-state*
+                                 (fn [state]
+                                   (if (contains? (:tabs state) tab-id)
+                                     (update-in state [:tabs tab-id]
+                                                (fn [tab]
+                                                  (-> tab
+                                                      (cond-> (seq pending-svs)
+                                                        (update :subviews merge pending-svs))
+                                                      (assoc :page-cursor-paths page-paths)
+                                                      (update :renders actions/record-render-in render-info))))
+                                     state)))]
+                 (watch/catch-up-page-paths! tab-id seen commit page-paths)
                  (subview/wire-subviews! app-state* tab-id (keys pending-svs))
                  {:title                  title
                   :head-html              head-html

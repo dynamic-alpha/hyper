@@ -50,6 +50,26 @@
             (not= (get-in old-state p) (get-in new-state p)))
           paths)))
 
+(defn catch-up-page-paths!
+  "Trigger a full render of `tab-id` when a write to a newly tracked page
+   cursor path was missed.
+
+   The watcher below only reacts to paths in the tab's committed
+   `:page-cursor-paths`.  A render that reads a path for the first time
+   commits it at its end, so a write to it while the render runs is missed:
+   the render did not see it and the watcher was not yet looking.  Called
+   with the `[before after]` states of the commit swap and `paths` the render
+   read: the paths `before` did not track are compared between `seen` (the
+   state the render read them from) and `after`.  Paths already tracked
+   were watched throughout, and a nil `before` set means the watcher's
+   coarse fallback caught every write.  No-op without an attached renderer."
+  [tab-id seen [before after] paths]
+  (let [tracked (get-in before [:tabs tab-id :page-cursor-paths])]
+    (when (and seen (some? tracked))
+      (when-let [trigger-render! (get-in after [:tabs tab-id :renderer :trigger-render!])]
+        (when (any-path-changed? seen after (remove (set tracked) paths))
+          (trigger-render!))))))
+
 (defn setup-watchers!
   "Setup a single watcher on app-state that triggers re-renders when
    global, session, tab, or route state changes for this tab, and triggers

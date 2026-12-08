@@ -523,7 +523,8 @@
   [app-state* tab-id sid]
   (when-let [{:keys [render-fn deps] :as spec} (get-subview app-state* tab-id sid)]
     (when render-fn
-      (let [tab-state  (get-in @app-state* [:tabs tab-id])
+      (let [seen       @app-state*
+            tab-state  (get-in seen [:tabs tab-id])
             session-id (:session-id tab-state)
             req        (context/context-request app-state* tab-id session-id)
             under      (drawn-under (:subviews tab-state) sid)]
@@ -544,16 +545,23 @@
                                                        {:region  sid
                                                         :html    html
                                                         :actions @context/*rendered-actions*})]
-              (swap! app-state*
-                     (fn [state]
-                       (cond-> (assoc-in state [:tabs tab-id :subviews sid]
-                                         (assoc spec
-                                                :dep-vals    (mapv deref deps)
-                                                :html-id     sid
-                                                :nested-ids  drawn))
-                         (and (seq extra-paths)
-                              (some? (get-in state [:tabs tab-id :page-cursor-paths])))
-                         (update-in [:tabs tab-id :page-cursor-paths] into extra-paths))))
+              ;; Reads here are live, so `seen` (taken before the body ran)
+              ;; is a conservative stand-in for the values it read: a write
+              ;; between the two costs an extra full render, never a lost one.
+              (watch/catch-up-page-paths!
+                tab-id
+                seen
+                (swap-vals! app-state*
+                            (fn [state]
+                              (cond-> (assoc-in state [:tabs tab-id :subviews sid]
+                                                (assoc spec
+                                                       :dep-vals    (mapv deref deps)
+                                                       :html-id     sid
+                                                       :nested-ids  drawn))
+                                (and (seq extra-paths)
+                                     (some? (get-in state [:tabs tab-id :page-cursor-paths])))
+                                (update-in [:tabs tab-id :page-cursor-paths] into extra-paths))))
+                extra-paths)
               (doseq [id    (clojure.set/difference under drawn)
                       :when (= :render (:scope (get-subview app-state* tab-id id)))]
                 (remove-subview! app-state* tab-id id))

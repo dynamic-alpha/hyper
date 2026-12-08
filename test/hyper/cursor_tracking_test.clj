@@ -392,3 +392,91 @@
         (swap! app* assoc-in [:tabs tab-id :data :shown] 1)
         (is (= 1 @fulls) "writing a read tab cursor still triggers a full render")
         (finally (cleanup!))))))
+
+;; ---------------------------------------------------------------------------
+;; Writes that land while a render runs, to a page cursor path it newly reads
+;; ---------------------------------------------------------------------------
+;; The watcher filters by the :page-cursor-paths the previous render
+;; committed, so a path read for the first time is not watched until the
+;; render commits it.  `watch/catch-up-page-paths!` covers that window.
+
+(defn- mid-render-write-page
+  "A page that reads :a always and :b from its second render on (or always,
+   with `b-from-start?`).  During its second render, before reading :b, it
+   runs `@write!` on another thread and waits for it, so the write lands
+   after the render's snapshot."
+  [renders write! b-from-start?]
+  (fn [_]
+    (let [a* (h/tab-cursor :a 0)
+          b* (h/tab-cursor :b "init")
+          n  (swap! renders inc)]
+      (when (= n 2) @(future (@write!)))
+      [:div (str @a*)
+       (when (or b-from-start? (>= n 2)) [:span @b*])])))
+
+(deftest write-to-newly-read-page-path-during-render-triggers-full-render
+  (testing "a path first read in this render, written while it runs"
+    (let [renders (atom 0)
+          write!  (atom (fn []))
+          {:keys [app* tab-id fulls rerender! cleanup!]}
+          (setup-tab (mid-render-write-page renders write! false))]
+      (try
+        (reset! write! #(swap! app* assoc-in [:tabs tab-id :data :b] "next"))
+        (rerender!)
+        (is (= 1 @fulls) "the missed write re-renders the page once")
+        (finally (cleanup!)))))
+
+  (testing "a path already tracked is caught by the watcher alone, not twice"
+    (let [renders (atom 0)
+          write!  (atom (fn []))
+          {:keys [app* tab-id fulls rerender! cleanup!]}
+          (setup-tab (mid-render-write-page renders write! true))]
+      (try
+        (reset! write! #(swap! app* assoc-in [:tabs tab-id :data :b] "next"))
+        (rerender!)
+        (is (= 1 @fulls))
+        (finally (cleanup!)))))
+
+  (testing "a newly read path with a default value and no concurrent write"
+    (let [renders (atom 0)
+          {:keys [fulls rerender! cleanup!]}
+          (setup-tab (mid-render-write-page renders (atom (fn [])) false))]
+      (try
+        (rerender!)
+        (is (= 0 @fulls))
+        (finally (cleanup!)))))
+
+  (testing "a render that writes the value it read"
+    (let [renders (atom 0)
+          {:keys [fulls rerender! cleanup!]}
+          (setup-tab (fn [_]
+                       (let [b* (h/tab-cursor :b "init")]
+                         (when (>= (swap! renders inc) 2)
+                           (reset! b* @b*))
+                         [:div (when (>= @renders 2) @b*)])))]
+      (try
+        (rerender!)
+        (is (= 0 @fulls))
+        (finally (cleanup!))))))
+
+(deftest write-to-newly-read-page-path-during-partial-render-triggers-full-render
+  (testing "a region reads a non-dep cursor for the first time in a partial render, written while it runs"
+    (let [write! (atom nil)
+          {:keys [app* tab-id fulls partials cleanup!]}
+          (setup-tab
+            (fn [_]
+              (let [a* (h/tab-cursor :a 0)
+                    c* (h/tab-cursor :c "init")]
+                [:div
+                 (h/reactive {:key :r} [a*]
+                             [:span (str @a*)
+                              (when (= 1 @a*)
+                                (when-let [w @write!] @(future (w)))
+                                @c*)])])))]
+      (try
+        (swap! app* assoc-in [:tabs tab-id :data :a] 1)
+        (is (= ["r_T_r"] @partials) "the dep write queued a partial")
+        (reset! write! #(swap! app* assoc-in [:tabs tab-id :data :c] "next"))
+        (subview/partial-render app* tab-id "r_T_r")
+        (is (= 1 @fulls) "the missed write re-renders the page once")
+        (finally (cleanup!))))))
