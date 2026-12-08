@@ -33,6 +33,7 @@
    read during renders, and closed at unmount is simply a value threaded
    immutably through the lifecycle."
   (:require [hyper.context :as context]
+            [hyper.forms :as forms]
             [hyper.subview :as subview]
             [taoensso.telemere :as t]))
 
@@ -40,33 +41,13 @@
 ;; form-3 — the View record
 ;; ---------------------------------------------------------------------------
 
-(defrecord View [mount render unmount])
+(def view
+  "Construct a form-3 `View` from a map.  See `hyper.forms/view`."
+  forms/view)
 
-(defn view
-  "Construct a form-3 `View` from a map.
-
-   Keys:
-   - :render  (required) `(fn [resource req] -> hiccup)`.  `resource` is the
-              value returned by `:mount` (nil when there is no `:mount`).
-   - :mount   (optional) `(fn [] -> resource)`.  Runs once when the view
-              mounts.  Its return value is the resource threaded into
-              `:render` and `:unmount`.
-   - :unmount (optional) `(fn [resource] -> any)`.  Runs once when the view
-              unmounts (route change, re-mount, or tab disconnect).
-
-   A `View` is a distinct record type — not a bare map — so page dispatch
-   can tell it apart unambiguously from a hiccup vector, a form-2 render
-   fn, or a Ring response map."
-  [{:keys [mount render unmount] :as spec}]
-  (when-not (ifn? render)
-    (throw (ex-info "hyper.lifecycle/view requires a :render function"
-                    {:spec spec})))
-  (->View mount render unmount))
-
-(defn view?
+(def view?
   "True when x is a form-3 `View`."
-  [x]
-  (instance? View x))
+  forms/view?)
 
 ;; ---------------------------------------------------------------------------
 ;; Page-view lifecycle dispatch (form-1 / form-2 / form-3)
@@ -94,24 +75,10 @@
       (t/error! {:id :hyper.error/render} e)
       (render-error-fn e req))))
 
-(defn- run-mount
-  "Run a form-3 :mount (if any) with effects allowed (guard disabled),
-   returning the resource value threaded into render/unmount."
-  [^View v]
-  (binding [context/*render-guard* nil]
-    (when-let [m (:mount v)] (m))))
-
-(defn run-unmount!
+(def run-unmount!
   "Run a stored page-view's :unmount (form-3 only), with effects allowed.
-   Swallows and logs exceptions so teardown never breaks a render or
-   disconnect cleanup."
-  [stored]
-  (when-let [u (:unmount stored)]
-    (binding [context/*render-guard* nil]
-      (try
-        (u (:resource stored))
-        (catch Throwable e
-          (t/error! {:id :hyper.error/view-unmount} e))))))
+   See `hyper.forms/run-unmount!`."
+  forms/run-unmount!)
 
 (defn- slot-path
   "Path inside `[:tabs tab-id]` where a mount slot's view is stored."
@@ -132,9 +99,11 @@
 
 (defn- unmount-slot!
   "Run a slot's form-3 `:unmount`, tear down its mount-scoped subviews, and
-   remove it from app-state."
+   remove it from app-state.  Advances the tab's `:mount-epoch`, so the
+   views drawn under the old mount remount too (see `subview/render-view!`)."
   [app-state* tab-id slot]
   (when-let [stored (get-slot app-state* tab-id slot)]
+    (swap! app-state* update-in [:tabs tab-id :mount-epoch] (fnil inc 0))
     (run-unmount! stored)
     (subview/teardown-mount-scoped! app-state* tab-id slot)
     (let [p (slot-path slot)]
@@ -159,27 +128,6 @@
   (swap! app-state* update-in [:tabs tab-id] dissoc :page-view :mw-views)
   nil)
 
-(defn- action-count
-  "The active render's action position counter, or nil outside a render."
-  []
-  (some-> context/*action-idx* deref))
-
-(defn- setup-actions
-  "How many action positions setup took: the counter's advance from
-   `before`, or 0 outside a render."
-  [before]
-  (if-let [after (action-count)] (- after (or before after)) 0))
-
-(defn- skip-setup-actions!
-  "Advance the action counter past the positions `stored`'s setup took when
-   it mounted.  Actions get positional ids, so a later render of a form-2/3
-   render fn, which runs without its setup, numbers its actions as the first
-   render did instead of reusing the ids of the setup's actions."
-  [stored]
-  (let [n (:setup-actions stored 0)]
-    (when (and (pos? n) context/*action-idx*)
-      (swap! context/*action-idx* + n))))
-
 (defn- resolve-layer!
   "Call `f` on `req` under a fresh deferred render guard, detect form-1/2/3,
    commit via `commit!`, and return the rendered result.
@@ -188,15 +136,15 @@
    Form-1 effects are forwarded to the outer guard so they are flushed after
    the error boundary returns.  Form-2/3 render fns run under an active guard."
   [f req commit!]
-  (let [before            (action-count)
+  (let [before            (forms/action-count)
         [raw local-guard] (context/run-with-deferred-guard #(f req))
-        setup-n           (setup-actions before)]
+        setup-n           (forms/setup-actions before)]
     (cond
       (view? raw)
-      (let [resource (run-mount raw)
+      (let [resource (forms/run-mount raw)
             render'  (fn [r'] ((:render raw) resource r'))]
         (commit! {:form          :form-3
-                  :setup-actions (setup-actions before)
+                  :setup-actions (forms/setup-actions before)
                   :render-fn     render'
                   :resource      resource
                   :unmount       (:unmount raw)})
@@ -258,7 +206,7 @@
     (reset! next-fn* inner-fn))
   (fn [r]
     (vswap! reached* conj slot)
-    (skip-setup-actions! stored)
+    (forms/skip-setup-actions! stored)
     (binding [context/*mount-owner* slot]
       (context/with-active-guard #(render-fn r)))))
 
@@ -350,8 +298,15 @@
                                             (get kept-views (:slot layer)) inner-fn))
                            nil
                            (reverse layers))
+          ;; Realize the body here, so the views in it render under this
+          ;; error boundary and before the guard activates.
+          realized (fn [req]
+                     (let [body (outer-fn req)]
+                       (if (and (map? body) (:status body))
+                         body
+                         (subview/realize body))))
           body     (try
-                     (safe outer-fn render-error-fn req)
+                     (safe realized render-error-fn req)
                      (finally
                        ;; Tear down any previously-mounted layer that an outer
                        ;; middleware short-circuited past or threw before reaching.

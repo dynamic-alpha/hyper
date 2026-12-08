@@ -62,6 +62,34 @@
 ;; snapshot instead.
 (def ^:dynamic *page-cursor-values* nil)
 
+;; Views (`[view-fn & args]` in hiccup, see hyper.subview/render-view!).
+;; *view-scope* names the region, view or page whose body is being rendered:
+;; a view's id is its scope plus its :key, or plus its position among the
+;; scope's unkeyed views, counted by *view-counter* (an atom).  Both are
+;; rebound for each region and view body, so a partial render of one numbers
+;; its views exactly as the full render did.
+(def ^:dynamic *view-scope* "page")
+(def ^:dynamic *view-counter* nil)
+
+;; Bound to (atom []) while a view's setup (form-2/3) or body (form-1) runs:
+;; h/watch! adds its source here, making it a dep of the view, instead of
+;; registering a page-level watch.
+(def ^:dynamic *view-watches* nil)
+
+;; Class names of fns that hiccup calls like ordinary fns when they head a
+;; vector, instead of mounting them as views (defc's server render fns).
+(defonce plain-fn-classes (atom #{}))
+
+(defn mark-plain-fn!
+  "Make `[f & args]` in hiccup mean `(apply f args)` rather than a view."
+  [f]
+  (swap! plain-fn-classes conj (.getName (class f)))
+  f)
+
+(defn plain-fn?
+  [f]
+  (contains? @plain-fn-classes (.getName (class f))))
+
 ;; Set of app-state* cursor full-paths declared in enclosing h/reactive or
 ;; h/async :deps.  Reads at or under these paths are already handled by the
 ;; enclosing region's partial render and need not subscribe the whole page.
@@ -262,6 +290,9 @@
    #'*declared-signals*       (atom [])
    #'*rendered-actions*       (atom {})
    #'*page-cursor-paths*      (atom #{})
+   #'*view-scope*             "page"
+   #'*view-counter*           (atom 0)
+   #'*view-watches*           nil
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    #'*pending-subviews*       (atom {})
@@ -281,6 +312,9 @@
    #'*rendered-actions*       (atom {})
    #'*page-cursor-paths*      (atom #{})
    #'*page-cursor-values*     (atom {})
+   #'*view-scope*             "page"
+   #'*view-counter*           (atom 0)
+   #'*view-watches*           nil
    #'*region-dep-paths*       #{}
    #'*registered-subview-ids* (atom #{})
    ;; Partial reactive renders have no setup phase — the body is a pure

@@ -1987,6 +1987,88 @@ into functions:
      (live-clock clock*)]))
 ```
 
+## Views
+
+A view is a function used as the head of a hiccup vector. Each place a view
+is drawn is an instance with its own lifecycle (the same form-1 / form-2 /
+form-3 ladder as pages) and its own region: when a source it watches
+changes, only that instance re-renders.
+
+```clojure
+(defn order-row [{:keys [order]}]
+  ;; Setup — runs once per instance.
+  (let [status (shipping/status-atom (:id order))]
+    (h/watch! status)
+    ;; Render — runs on every render, with the vector's current args.
+    (fn [{:keys [order on-cancel]}]
+      [:tr [:td (:id order)] [:td @status]
+       [:td [:button {:data-on:click on-cancel} "Cancel"]]])))
+
+(defn orders-page [req]
+  [:table
+   (for [order @(h/global-cursor :orders)]
+     [order-row {:key       (:id order)
+                 :order     order
+                 :on-cancel (h/action (cancel! (:id order)))}])])
+```
+
+A view is called with the rest of the vector, which are its args. The first
+arg, when it is a map, is its props.
+
+- **form-1** `(fn [& args] -> hiccup)` is called on every render.
+- **form-2** `(fn [& args] -> (fn [& args] -> hiccup))` runs the outer fn
+  (setup) once per instance, and the inner fn on every render.
+- **form-3** `(fn [& args] -> (h/view {:mount :render :unmount}))` calls
+  `:render` as `(render resource & args)`, and `:unmount` when the instance
+  goes away.
+
+### Watching sources
+
+In a view, `h/watch!` makes the source a dep of the view instead of the page.
+A change re-renders that view alone. In form-2 setup, the source is watched
+before the view first renders, so no change is missed. When the instance
+unmounts, the watch is removed, and the source is disposed once nothing else
+watches it. `h/spawn!` workers started in a view belong to it and are
+interrupted when it unmounts.
+
+A form-1 view's sources are watched after the render that read them. A change
+in between is missed, so watch sources in form-2 setup.
+
+### Identity
+
+An instance is identified by the scope it is drawn in (the page, a region or
+another view), plus the `:key` in its props, or, without one, its position
+among the unkeyed views of that scope. Keys only have to be unique among a
+scope's views; two equal keys in one scope are an error. Give views in a
+dynamic list a `:key`, as with `h/reactive`.
+
+An instance keeps its setup and resources until:
+
+- it is no longer drawn;
+- the vector's fn changes. Instances are matched by fn identity, so use a
+  named fn as the head, not an inline `fn` or a `partial`, which is new each
+  render and remounts the view every render;
+- the page or a render middleware remounts (navigation, or a path parameter
+  change). Views in a middleware's output remount too.
+
+The instance's root element gets the instance's id, which is how its partial
+renders find it. A root with an `:id` of its own keeps it, and is wrapped in
+a `display: contents` div that carries the instance id.
+
+### Args from the page
+
+A view's args are made by the enclosing render, so its partial renders send
+them again as they were. Actions in props work as usual. If the args hold a
+region the enclosing render drew (an `h/reactive`, `h/async` or view passed
+as a child), a change to the view's deps renders the page instead, since the
+region in the args would be stale.
+
+### Plain fns
+
+Components made with `defc` are called with the vector's args, as before, and
+are not views. A vector headed by a fn is a view only during a hyper render:
+`(c/html [f ...])` outside one renders it as Chassis does.
+
 ## `async` — render-time data loading
 
 `async` loads data in the background and renders a placeholder until it lands —

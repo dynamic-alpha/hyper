@@ -123,6 +123,8 @@
          (.close this)))"
   protocols/Watchable)
 
+(declare do-watch!)
+
 (defn watch!
   "Watch an external source for changes, triggering a re-render of the current
    tab when it changes. Source must satisfy the `Watchable` protocol
@@ -142,7 +144,17 @@
    The mount boundary is keyed on `[handler path-params]`, so a source derived
    from a path-param re-subscribes when that path-param changes: the page
    remounts, tearing down the old watch and running setup for the new one.
-   Watches are cleaned up on remount and tab disconnect."
+   Watches are cleaned up on remount and tab disconnect.
+
+   In a view (see `hyper.core/view`), `source` instead becomes a dep of the
+   view: a change re-renders that view alone, and the watch lives as long as
+   the view instance does."
+  [source]
+  (if context/*view-watches*
+    (subview/add-view-watch! source)
+    (do-watch! source)))
+
+(defn- do-watch!
   [source]
   (context/guard-effect! :watch "h/watch!")
   (let [{:keys [tab-id app-state*]} (context/require-context! "watch!")]

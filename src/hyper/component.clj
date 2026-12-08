@@ -31,6 +31,7 @@
             [clojure.string :as str]
             [clojure.walk :as walk]
             [hyper.component.hiccup :as hiccup]
+            [hyper.context :as context]
             [hyper.datastar :as datastar]
             [hyper.signal :as signal]
             [squint.compiler :as squint])
@@ -515,7 +516,10 @@
        (defn ~cname
          ~@(when docstring [docstring])
          [attr-map# & children#]
-         (into [~tag-kw (attrs attr-map#)] children#)))))
+         (into [~tag-kw (attrs attr-map#)] children#))
+       ;; `[~cname attrs & children]` in hiccup is a call, not a view.
+       (context/mark-plain-fn! ~cname)
+       (var ~cname))))
 
 ;; ---------------------------------------------------------------------------
 ;; Attribute serialization (server -> attribute boundary)

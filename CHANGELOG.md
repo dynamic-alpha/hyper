@@ -14,8 +14,21 @@
   quality as the event stream. Large pages are sent much sooner and are
   somewhat larger. `:brotli {:quality 11}` restores the old page quality, but
   also applies it to the event stream, where it is much slower.
+- In a page, a hiccup vector headed by a fn is now a view: `[f a b]` calls
+  `f` with `a` and `b` as one instance of the view (see Features). Before,
+  Chassis called `(f)` and rendered `a` and `b` after it. Write `(f)` as its
+  own child to keep that. `defc` components are still called as before.
 
 ### Features
+
+- Views - A fn heading a hiccup vector, as in `[order-row {:key id :order
+  order}]`, is a view: an instance with the page's form-1 / form-2 / form-3
+  lifecycle, called with the vector's current args on every render. A source
+  passed to `h/watch!` in a view is a dep of that view alone, so a change
+  re-renders only it; in form-2 setup it is watched before the view first
+  renders. Instances are identified by `:key` or position within the page,
+  region or view that draws them, and unmount when no longer drawn, removing
+  their watches and stopping their `h/spawn!` workers.
 
 - Render middleware lifecycle - `:render-middleware` functions now participate
   in the same form-1 / form-2 / form-3 lifecycle ladder as page handlers.
@@ -67,6 +80,10 @@
   render.
 
 ### Bug Fixes
+
+- Lazy page content - The lazy parts of a page's hiccup (`for`, `map`, fns and
+  derefs) are evaluated within the page's error boundary. An exception in one
+  now renders the error page. Before, it failed the render.
 
 - Setup actions - An `h/action` made in a form-2 page's setup (or a form-3
   `:mount`) keeps its own id on later renders. Before, the first action the

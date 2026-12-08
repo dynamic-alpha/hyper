@@ -778,3 +778,40 @@
               (stop))))
         (finally
           (h/stop! stop))))))
+
+(deftest sse-view-with-drawn-args-renders-the-page-on-change
+  (testing "a change to a view's dep re-renders the page when the view's
+            args hold a region the page drew, instead of re-sending it stale"
+    (let [port    (free-port)
+          app*    (atom (state/init-state))
+          src     (atom 0)
+          renders (atom 0)
+          wrap    (fn [_ & _children]
+                    (h/watch! src)
+                    (fn [_ & children] (into [:div {:id "wrap"} "s=" @src] children)))
+          handler (h/create-handler
+                    [["/" {:name :home
+                           :get  (fn [_]
+                                   (swap! renders inc)
+                                   (let [c* (h/tab-cursor :c 0)]
+                                     [:div [wrap {} (h/reactive {:key :r} [c*] [:span "c=" @c*])]]))}]]
+                    :app-state app*)
+          stop    (h/start! handler {:port port})
+          client  (cookie-client)
+          base    (str "http://localhost:" port)]
+      (try
+        (is (= 200 (.statusCode (GET client (str base "/?tab-id=T")
+                                  (HttpResponse$BodyHandlers/ofString)))))
+        (let [resp                (GET client (str base "/hyper/events?tab-id=T")
+                                    (HttpResponse$BodyHandlers/ofInputStream))
+              {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
+          (try
+            (wait-until text #(str/includes? % "s=0") 3000)
+            (let [before @renders]
+              (reset! src 1)
+              (is (str/includes? (wait-until text #(str/includes? % "s=1") 3000) "s=1"))
+              (is (< before @renders) "the page rendered"))
+            (finally
+              (stop))))
+        (finally
+          (h/stop! stop))))))
