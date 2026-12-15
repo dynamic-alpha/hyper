@@ -118,7 +118,7 @@
           (try
             ;; Initial full render must arrive with n=0.
             (let [t (wait-until text #(str/includes? % "n=0") 5000)]
-              (is (str/includes? t "event: connected"))
+              (is (str/includes? t "event: datastar-hyper-connected"))
               (is (str/includes? t "datastar-patch-elements"))
               (is (str/includes? t "n=0")))
             ;; 3. Change server state — the app-state watcher must enqueue a
@@ -626,8 +626,8 @@
                                     (HttpResponse$BodyHandlers/ofInputStream))
               {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
           (try
-            (is (str/includes? (wait-until text #(str/includes? % "event: connected") 5000)
-                               "event: connected"))
+            (is (str/includes? (wait-until text #(str/includes? % "event: datastar-hyper-connected") 5000)
+                               "event: datastar-hyper-connected"))
             ;; stop! must not hang on / throw from the open SSE request.
             (let [t0      (System/currentTimeMillis)
                   _       (h/stop! server-stop)

@@ -601,27 +601,42 @@
   (->LocalSignal "_hyperConnected" "_hyper-connected" true))
 
 ;; datastar-fetch event detail.type -> connection token (wire string).
-;; `started` means the SSE request opened; the retry/error/finished family
-;; means the stream is no longer healthy.  Only `retries-failed` is terminal
-;; (Datastar's default `retry: auto` keeps retrying network errors), so a
-;; transient blip shows :reconnecting and only a genuine give-up shows :error.
+;; The stream is open once the server accepted it, sending its first event
+;; (see `format-connected-event`), not when the request starts: one that
+;; fails, as while the server is down, would otherwise flip it to :open until
+;; the failure.  Datastar retries the stream
+;; when it fails and when the server ends it (`retry: 'always'`, see
+;; `hyper.server/sse-connect-expr`), dispatching `retrying` either way, so the
+;; first `retrying` after the stream was open changes nothing: only a second
+;; one, a reconnect that failed, means the server is gone.  So a restart the
+;; page reconnects across at once never shows :reconnecting.  `error` means
+;; the stream is no longer healthy; `retries-failed` is terminal.
 (def ^:private fetch-type->token
-  {"started"        "open"
-   "retrying"       "reconnecting"
-   "error"          "reconnecting"
-   "retries-failed" "error"
-   "finished"       "reconnecting"})
+  {"datastar-hyper-connected" "open"
+   "error"                    "reconnecting"
+   "retries-failed"           "error"})
 
 (defn- connection-tracking-js
   "The Datastar `data-on:datastar-fetch` expression that maps the SSE
    connection's fetch lifecycle to the connection signals.  Filtered to the
    element that initiated the SSE `@get` (`evt.detail.el === el`) so action
-   POSTs do not perturb it."
+   POSTs do not perturb it.  `el._hyperRetries` counts the `retrying` events
+   since the server last accepted the stream, or it was last opened."
   []
-  (let [branches (map (fn [[event-type token]]
-                        (format "evt.detail.type === '%s' ? ($_hyperConnection = '%s', $_hyperConnected = %s)"
-                                event-type token (if (= token "open") "true" "false")))
-                      fetch-type->token)]
+  (let [set-token (fn [token]
+                    (format "$_hyperConnection = '%s', $_hyperConnected = %s"
+                            token (if (= token "open") "true" "false")))
+        branches  (concat
+                    ["evt.detail.type === 'started' ? (el._hyperRetries = 0)"
+                     (str "evt.detail.type === 'retrying' ? "
+                          "((el._hyperRetries = (el._hyperRetries || 0) + 1) > 1 && ("
+                          (set-token "reconnecting") "))")]
+                    (map (fn [[event-type token]]
+                           (format "evt.detail.type === '%s' ? (%s%s)"
+                                   event-type
+                                   (if (= token "open") "el._hyperRetries = 0, " "")
+                                   (set-token token)))
+                         fetch-type->token))]
     (str "evt.detail.el === el && (" (str/join " : " branches) " : null)")))
 
 (defn connection-attrs

@@ -166,6 +166,15 @@
   until it was reloaded by hand, and Datastar gave up retrying a server that
   was down for longer than a few minutes.
 
+- `connection*` - It is `:open` once the server accepted the stream, sending
+  its first event, and stays `:open` when the stream ends cleanly; it turns
+  `:reconnecting` only once a reconnect fails. Before, it was `:open` as soon
+  as a request started, so a page reconnecting to a server that was down
+  showed the connection open, and it stayed `:reconnecting` after Datastar
+  reconnected on its own.
+  The stream's first event is named `datastar-hyper-connected` instead of
+  `connected`, so that Datastar passes it on to the page.
+
 ## 0.4.0 — 2026-11-16
 
 ### Upgrading

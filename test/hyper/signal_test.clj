@@ -438,12 +438,13 @@
       (let [js (get attrs (keyword "data-on:datastar-fetch"))]
         ;; isolates the SSE connection from action POSTs
         (is (clojure.string/includes? js "evt.detail.el === el"))
-        ;; healthy stream
+        ;; healthy stream: the server accepted it, not merely a request started
         (is (clojure.string/includes?
-              js "evt.detail.type === 'started' ? ($_hyperConnection = 'open', $_hyperConnected = true)"))
-        ;; transient drop
+              js "evt.detail.type === 'datastar-hyper-connected' ? (el._hyperRetries = 0, $_hyperConnection = 'open', $_hyperConnected = true)"))
+        (is (not (clojure.string/includes? js "'started' ? ($_hyperConnection")))
+        ;; a reconnect that failed: the second retry since the stream was open
         (is (clojure.string/includes?
-              js "'retrying' ? ($_hyperConnection = 'reconnecting', $_hyperConnected = false)"))
+              js "'retrying' ? ((el._hyperRetries = (el._hyperRetries || 0) + 1) > 1 && ($_hyperConnection = 'reconnecting', $_hyperConnected = false))"))
         ;; terminal failure
         (is (clojure.string/includes?
               js "'retries-failed' ? ($_hyperConnection = 'error', $_hyperConnected = false)"))))))

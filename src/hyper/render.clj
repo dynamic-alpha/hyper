@@ -434,10 +434,12 @@
            (pop-thread-bindings)))))))
 
 (defn format-connected-event
-  "Format the initial SSE connected event for a tab."
+  "Format the initial SSE event for a tab.  Datastar dispatches an event named `datastar-*` as a
+   `datastar-fetch` event of that type, with each `data:` line as a key and value, so the page can
+   tell the stream is open (see `hyper.signal/connection*`) before the first render arrives."
   [tab-id]
-  (str "event: connected\n"
-       "data: {\"tab-id\":\"" tab-id "\"}\n\n"))
+  (str "event: datastar-hyper-connected\n"
+       "data: tab-id " tab-id "\n\n"))
 
 (defn format-heartbeat
   "Format an SSE keepalive as a comment line.  Lines beginning with ':' are

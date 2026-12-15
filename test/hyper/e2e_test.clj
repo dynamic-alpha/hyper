@@ -358,7 +358,8 @@
 (defn- reconnect-get [_]
   [:div
    [:h1 "Test Reconnect"]
-   [:button#retry {:data-on:click (h/reconnect)} "Retry"]])
+   [:button#retry {:data-on:click (h/reconnect)} "Retry"]
+   [:span#connection {:data-text (h/expr @h/connection*)}]])
 
 (defn- sign-out-get [_]
   (let [user* (h/session-cursor :user "none")
@@ -2057,6 +2058,72 @@
             (is (true? (eval-js "window.__beforeReload")) "without a reload")
             (w/click "#click-b")
             (is (wait-for-text "#clicks" "a,b") "the tab kept its state")))
+        (finally
+          (close-browser! browser-info))))))
+
+(deftest ^:e2e connection-is-open-only-once-the-server-answers-test
+  (testing "connection* is not :open while reconnects fail, as while the server
+            is down, and is again once the server answers"
+    (let [browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)
+          blocked      (atom false)]
+      (try
+        (w/with-page page
+          (.route page (java.util.regex.Pattern/compile ".*/hyper/events\\?tab-id=.*")
+                  (reify java.util.function.Consumer
+                    (accept [_ route]
+                      (let [^com.microsoft.playwright.Route route route]
+                        (if @blocked (.abort route) (.resume route))))))
+          (w/navigate (str base-url "/reconnect"))
+          (wait-for-sse)
+          (is (wait-for-text "#connection" "open"))
+          (let [tab-id   (body-tab-id)
+                renderer (get-in @@test-state* [:tabs tab-id :renderer])]
+            (eval-js (str "(() => { window.__connection = [];"
+                          " new MutationObserver(() => window.__connection.push("
+                          "   document.getElementById('connection').textContent))"
+                          "  .observe(document.getElementById('connection'),"
+                          "           {childList: true, characterData: true, subtree: true}); })()"))
+            (reset! blocked true)
+            ((:stop! renderer))
+            (is (wait-for-text "#connection" "reconnecting"))
+            ;; the reconnect and Datastar's first retries fail meanwhile
+            (Thread/sleep 2500)
+            (is (not-any? #{"open"} (eval-js "window.__connection"))
+                "a reconnect that fails never shows the connection open")
+            (reset! blocked false)
+            (is (wait-for-text "#connection" "open" :timeout 10000)
+                "open once the server answers")
+            (is (wait-for-pred #(stream-reattached? tab-id renderer)))))
+        (finally
+          (close-browser! browser-info))))))
+
+(deftest ^:e2e connection-stays-open-across-a-reconnect-test
+  (testing "connection* stays :open while the page reconnects to a server
+            that answers, whether the stream ended or the page replaced it"
+    (let [browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str base-url "/reconnect"))
+          (wait-for-sse)
+          (is (wait-for-text "#connection" "open"))
+          (let [tab-id   (body-tab-id)
+                renderer (get-in @@test-state* [:tabs tab-id :renderer])]
+            (eval-js (str "(() => { window.__connection = [];"
+                          " new MutationObserver(() => window.__connection.push("
+                          "   document.getElementById('connection').textContent))"
+                          "  .observe(document.getElementById('connection'),"
+                          "           {childList: true, characterData: true, subtree: true}); })()"))
+            ((:stop! renderer))
+            (is (wait-for-pred #(stream-reattached? tab-id renderer)))
+            (let [renderer (get-in @@test-state* [:tabs tab-id :renderer])]
+              (eval-js "window.hyper.reconnect()")
+              (is (wait-for-pred #(stream-reattached? tab-id renderer))))
+            (is (every? #{"open"} (eval-js "window.__connection"))
+                "never anything but open")))
         (finally
           (close-browser! browser-info))))))
 
