@@ -2144,6 +2144,56 @@
   (let [current (get-in @@test-state* [:tabs tab-id :renderer])]
     (and (some? current) (not (identical? current renderer)))))
 
+(defn- body-tab-id
+  "The tab id of the current page, from its `<body>` `data-init`."
+  []
+  (second (re-find #"tab-id=([^']+)'"
+                   (str (eval-js "document.body.getAttribute('data-init')")))))
+
+(deftest ^:e2e stream-ended-by-the-server-reconnects-test
+  (testing "a stream the server ends without the page being told to reconnect,
+            as when it stops, is reopened, keeping the tab and its state"
+    (let [browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str base-url "/action-retry"))
+          (wait-for-sse)
+          (w/click "#click-a")
+          (is (wait-for-text "#clicks" "a"))
+          (let [tab-id   (body-tab-id)
+                renderer (get-in @@test-state* [:tabs tab-id :renderer])]
+            (eval-js "window.__beforeReload = true")
+            ((:stop! renderer))
+            (is (wait-for-pred #(stream-reattached? tab-id renderer) :timeout 3000)
+                "the tab's stream reconnected")
+            (is (true? (eval-js "window.__beforeReload")) "without a reload")
+            (w/click "#click-b")
+            (is (wait-for-text "#clicks" "a,b") "the tab kept its state")))
+        (finally
+          (close-browser! browser-info))))))
+
+(deftest ^:e2e stream-of-a-tab-the-server-lost-reloads-test
+  (testing "a page whose stream ends and whose tab the server no longer has,
+            as after a restart, reloads itself into a new tab"
+    (let [browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str base-url "/action-retry"))
+          (wait-for-sse)
+          (let [tab-id (body-tab-id)]
+            (is (wait-for-pred #(some? (get-in @@test-state* [:tabs tab-id :renderer]))))
+            (eval-js "window.__beforeReload = true")
+            (hyper.server/cleanup-tab! @test-state* tab-id)
+            (is (wait-for-pred #(nil? (eval-js "window.__beforeReload")))
+                "the page reloaded")
+            (is (wait-for-pred #(not= tab-id (body-tab-id))) "into a new tab")))
+        (finally
+          (close-browser! browser-info))))))
+
 (deftest ^:e2e rotate-session-keeps-the-sessions-tabs-test
   (testing "rotating the session keeps its tabs and their state in the person's browser, and sends a planted tab to a fresh session"
     (let [browser-info (launch-browser)

@@ -1587,11 +1587,15 @@ action({
 (defn sse-connect-expr
   "The Datastar `@get` expression that opens (or re-opens) this tab's SSE
    connection.  Shared by the initial `<body>` `data-init` and `h/reconnect`
-   so the two can never drift in endpoint, base-path, or fetch options."
+   so the two can never drift in endpoint, base-path, or fetch options.
+
+   The stream is retried also when the server ends it (`retry: 'always'`), as
+   when it restarts, and without a limit: a second after it ends or a try
+   fails, for as long as the server stays down."
   [base-path tab-id open-when-hidden?]
-  (str "@get('" base-path "/hyper/events?tab-id=" tab-id "'"
-       (when open-when-hidden? ", {openWhenHidden: true}")
-       ")"))
+  (str "@get('" base-path "/hyper/events?tab-id=" tab-id "', {"
+       (when open-when-hidden? "openWhenHidden: true, ")
+       "retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"))
 
 (defn- page-response
   "Assemble a full HTML document Ring response from a render-tab result.

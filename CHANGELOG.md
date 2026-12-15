@@ -164,6 +164,14 @@
   server kept the default under `:r0` beside the client's value under `:r-0`,
   both sent as `r0`, so a patch could reset what was typed to the default.
 
+- Server restarts - A page whose event stream ends, as when its server stops
+  or restarts or a proxy closes the stream, reconnects on its own a second
+  later, trying again every second while the server stays down, and never
+  gives up. When the server no longer has its tab, the page reloads into a
+  new one. Before, such a page stayed disconnected and its clicks did nothing
+  until it was reloaded by hand, and Datastar gave up retrying a server that
+  was down for longer than a few minutes.
+
 ## 0.4.0 — 2026-11-16
 
 ### Upgrading

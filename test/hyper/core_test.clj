@@ -1169,7 +1169,7 @@
       (binding [context/*request* {:hyper/session-id "s1"
                                    :hyper/tab-id     "tab_abc"
                                    :hyper/app-state  app-state*}]
-        (is (= "@get('/hyper/events?tab-id=tab_abc', {openWhenHidden: true})"
+        (is (= "@get('/hyper/events?tab-id=tab_abc', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
                (hy/reconnect))))))
 
   (testing "reconnect honors :base-path and :open-when-hidden? false"
@@ -1178,7 +1178,7 @@
       (binding [context/*request* {:hyper/session-id "s1"
                                    :hyper/tab-id     "tab_xyz"
                                    :hyper/app-state  app-state*}]
-        (is (= "@get('/app/hyper/events?tab-id=tab_xyz')"
+        (is (= "@get('/app/hyper/events?tab-id=tab_xyz', {retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
                (hy/reconnect))))))
 
   (testing "reconnect throws outside request context"
