@@ -2610,6 +2610,26 @@ tab is hidden and reopening it when visible — pass `:open-when-hidden? false`:
     :open-when-hidden? false))
 ```
 
+When the stream ends or a try to open it fails, as when the server restarts,
+Datastar retries it a second later, every second, for as long as the server
+stays down. `:sse-retry` takes Datastar's retry options as Clojure data, merged
+over these defaults:
+
+```clojure
+(def handler
+  (h/create-handler
+    #'routes
+    ;; the defaults
+    :sse-retry {:retry           :always   ;; also when the server ends the stream
+                :retry-scaler    1         ;; every :retry-interval (1000ms)
+                :retry-max-count ##Inf}))
+```
+
+`:retry` is `:auto`, `:error`, `:always` or `:never`; `:retry-interval`,
+`:retry-max-wait` and `:retry-max-count` are also passed on. A key set to nil
+uses Datastar's own default, as `{:retry-scaler nil}` for its exponential
+backoff.
+
 Hyper's built-in `/hyper/events` endpoint automatically sends SSE-friendly
 headers, including `Cache-Control: no-cache, no-transform` and
 `X-Accel-Buffering: no`, to improve compatibility with reverse proxies.

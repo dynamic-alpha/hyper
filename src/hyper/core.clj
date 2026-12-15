@@ -727,13 +727,14 @@
    When the server no longer has the tab, the page reloads instead.
 
    Reuses the exact same `@get` the page booted with (endpoint, base-path, and
-   `openWhenHidden`), so the two can't drift.  Must be called in render
+   fetch options), so the two can't drift.  Must be called in render
    context."
   []
-  (let [{:keys [tab-id app-state*]} (context/require-context! "reconnect")
-        base-path                   (get @app-state* :base-path "")
-        owh?                        (get @app-state* :open-when-hidden? true)]
-    (server/sse-connect-expr base-path tab-id owh?)))
+  (let [{:keys [tab-id app-state*]} (context/require-context! "reconnect")]
+    (server/sse-connect-expr {:base-path         (get @app-state* :base-path "")
+                              :tab-id            tab-id
+                              :open-when-hidden? (get @app-state* :open-when-hidden? true)
+                              :sse-retry         (:sse-retry @app-state*)})))
 
 ;; ---------------------------------------------------------------------------
 ;; Client param support for actions

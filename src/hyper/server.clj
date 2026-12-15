@@ -1584,18 +1584,44 @@ action({
 });
 "))])
 
+(def default-sse-retry
+  "The retry options of the SSE connection, in `:sse-retry` of
+   `create-handler`: retried also when the server ends the stream
+   (`:retry :always`), as when it restarts, a second after it ends or a try
+   fails (`:retry-scaler 1`), and for as long as the server stays down."
+  {:retry           :always
+   :retry-scaler    1
+   :retry-max-count ##Inf})
+
+(def ^:private sse-retry-keys
+  [[:retry "retry"]
+   [:retry-interval "retryInterval"]
+   [:retry-scaler "retryScaler"]
+   [:retry-max-wait "retryMaxWait"]
+   [:retry-max-count "retryMaxCount"]])
+
+(defn- js-fetch-option-value [v]
+  (cond (keyword? v)  (str "'" (name v) "'")
+        (= ##Inf v)   "Infinity"
+        :else         (str v)))
+
 (defn sse-connect-expr
   "The Datastar `@get` expression that opens (or re-opens) this tab's SSE
    connection.  Shared by the initial `<body>` `data-init` and `h/reconnect`
    so the two can never drift in endpoint, base-path, or fetch options.
 
-   The stream is retried also when the server ends it (`retry: 'always'`), as
-   when it restarts, and without a limit: a second after it ends or a try
-   fails, for as long as the server stays down."
-  [base-path tab-id open-when-hidden?]
-  (str "@get('" base-path "/hyper/events?tab-id=" tab-id "', {"
-       (when open-when-hidden? "openWhenHidden: true, ")
-       "retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"))
+   `sse-retry` is merged over `default-sse-retry`; a key set to nil falls
+   back to Datastar's default."
+  [{:keys [base-path tab-id open-when-hidden? sse-retry]}]
+  (let [retry (merge default-sse-retry sse-retry)]
+    (str "@get('" base-path "/hyper/events?tab-id=" tab-id "', {"
+         (->> (concat (when open-when-hidden? ["openWhenHidden: true"])
+                      (for [[k js-k] sse-retry-keys
+                            :let     [v (get retry k)]
+                            :when    (some? v)]
+                        (str js-k ": " (js-fetch-option-value v))))
+              (clojure.string/join ", "))
+         "})")))
 
 (defn- page-response
   "Assemble a full HTML document Ring response from a render-tab result.
@@ -1603,7 +1629,7 @@ action({
    Shared by page-handler and not-found-handler so both emit identical document
    scaffolding, differing only in `status` and `fallback-title` (the <title>
    used when the result has no :title)."
-  [result {:keys [datastar-url open-when-hidden? base-path webkit-sse-shim? core-version tree-shake? squint-core-url signal-seq action-seq]
+  [result {:keys [datastar-url open-when-hidden? sse-retry base-path webkit-sse-shim? core-version tree-shake? squint-core-url signal-seq action-seq]
            :or   {open-when-hidden? true
                   base-path         ""
                   webkit-sse-shim?  true}}
@@ -1650,7 +1676,10 @@ action({
                                                                     ;; Last: Datastar applies attributes in order, and the
                                                                     ;; @get fires its `started` fetch event immediately, so the
                                                                     ;; listener above must already be attached to see it.
-                                                                    {:data-init (sse-connect-expr base-path tab-id open-when-hidden?)})
+                                                                    {:data-init (sse-connect-expr {:base-path         base-path
+                                                                                                   :tab-id            tab-id
+                                                                                                   :open-when-hidden? open-when-hidden?
+                                                                                                   :sse-retry         sse-retry})})
                                                                   [:div div-attrs (c/raw body-html)]
                                                                   (hyper-scripts tab-id base-path)]]])]
     {:status  status
@@ -2110,6 +2139,14 @@ action({
    - :open-when-hidden? Keep the SSE connection open when the browser tab is hidden
                         (default true). When false, Datastar closes the connection
                         on tab hide and reopens it when the tab becomes visible.
+   - :sse-retry         Map of Datastar's retry options for the SSE connection,
+                        merged over `default-sse-retry` (`{:retry :always
+                        :retry-scaler 1 :retry-max-count ##Inf}`): `:retry`
+                        (`:auto`, `:error`, `:always` or `:never`),
+                        `:retry-interval`, `:retry-scaler`, `:retry-max-wait`
+                        and `:retry-max-count`.  A key set to nil uses
+                        Datastar's default, e.g. `{:retry-scaler nil}` for its
+                        exponential backoff.
    - :webkit-sse-shim?  Inject a small client shim (into <head>, only for
                         WebKit/Safari user agents) that routes the GET render
                         stream through a native EventSource instead of
@@ -2263,6 +2300,7 @@ action({
                                 :heartbeat-ms heartbeat-ms
                                 :brotli (:brotli opts)
                                 :open-when-hidden? (get opts :open-when-hidden? true)
+                                :sse-retry (:sse-retry opts)
                                 :tree-shake? (:tree-shake? opts)
                                 :source-map? (:source-map? opts)
                                 :param-transformer (or (:param-transformer opts)

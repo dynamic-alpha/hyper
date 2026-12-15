@@ -1279,11 +1279,16 @@
 (deftest test-sse-connect-expr
   (testing "builds the SSE @get expression shared by data-init and reconnect"
     (is (= "@get('/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
-           (server/sse-connect-expr "" "tab_1" true)))
+           (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :open-when-hidden? true})))
     (is (= "@get('/hyper/events?tab-id=tab_1', {retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
-           (server/sse-connect-expr "" "tab_1" false)))
+           (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :open-when-hidden? false})))
     (is (= "@get('/app/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
-           (server/sse-connect-expr "/app" "tab_1" true))))
+           (server/sse-connect-expr {:base-path "/app" :tab-id "tab_1" :open-when-hidden? true}))))
+
+  (testing ":sse-retry is merged over the defaults, nil falling back to Datastar's"
+    (is (= "@get('/hyper/events?tab-id=tab_1', {retry: 'error', retryInterval: 500, retryMaxCount: Infinity})"
+           (server/sse-connect-expr {:base-path "" :tab-id "tab_1"
+                                     :sse-retry {:retry :error :retry-interval 500 :retry-scaler nil}}))))
 
   (testing "the page's data-init uses the same builder"
     (let [app-state* (atom (state/init-state))
@@ -1294,7 +1299,15 @@
       (is (string/includes? body "/hyper/events?tab-id=tab_"))
       (is (string/includes? body "openWhenHidden: true"))
       ;; :open-when-hidden? is stashed so reconnect can reproduce it
-      (is (true? (:open-when-hidden? @app-state*))))))
+      (is (true? (:open-when-hidden? @app-state*)))))
+
+  (testing ":sse-retry reaches the page's data-init and is stashed for reconnect"
+    (let [app-state* (atom (state/init-state))
+          routes     [["/" {:name :home :get (fn [_req] [:div "Home"])}]]
+          handler    (server/create-handler routes app-state* {:sse-retry {:retry-scaler 2}})
+          body       (:body (handler {:uri "/" :request-method :get}))]
+      (is (string/includes? body "retryScaler: 2"))
+      (is (= {:retry-scaler 2} (:sse-retry @app-state*))))))
 
 (deftest test-rendered-page-wires-connection-signals
   (testing "an initial page load declares the connection signals + handler on <body>"
