@@ -1278,11 +1278,11 @@
 
 (deftest test-sse-connect-expr
   (testing "builds the SSE @get expression shared by data-init and reconnect"
-    (is (= "@get('/hyper/events?tab-id=tab_1', {openWhenHidden: true})"
+    (is (= "@get('/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
            (server/sse-connect-expr "" "tab_1" true)))
-    (is (= "@get('/hyper/events?tab-id=tab_1')"
+    (is (= "@get('/hyper/events?tab-id=tab_1', {retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
            (server/sse-connect-expr "" "tab_1" false)))
-    (is (= "@get('/app/hyper/events?tab-id=tab_1', {openWhenHidden: true})"
+    (is (= "@get('/app/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
            (server/sse-connect-expr "/app" "tab_1" true))))
 
   (testing "the page's data-init uses the same builder"
