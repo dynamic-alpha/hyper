@@ -57,6 +57,13 @@
   read it too. Before, `:hyper/env` passed in `:req` reached only the render,
   and `h/env` in `test-action` gave nil.
 
+- Reconnecting - `:sse-retry` sets how the event stream is retried, with
+  Datastar's retry options as Clojure data, merged over the defaults
+  `{:retry :always :retry-scaler 1 :retry-max-count ##Inf}`:
+  `(h/create-handler routes :sse-retry {:retry-interval 2000})`. A key set to
+  nil uses Datastar's own default, as `{:retry-scaler nil}` for its
+  exponential backoff.
+
 ### Performance
 
 - Many regions - A render with many `h/reactive`, `h/async` or view regions

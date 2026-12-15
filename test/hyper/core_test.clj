@@ -1181,5 +1181,14 @@
         (is (= "@get('/app/hyper/events?tab-id=tab_xyz', {retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
                (hy/reconnect))))))
 
+  (testing "reconnect honors :sse-retry"
+    (let [app-state* (atom (assoc (state/init-state)
+                                  :base-path "" :open-when-hidden? false :sse-retry {:retry :auto}))]
+      (binding [context/*request* {:hyper/session-id "s1"
+                                   :hyper/tab-id     "tab_xyz"
+                                   :hyper/app-state  app-state*}]
+        (is (= "@get('/hyper/events?tab-id=tab_xyz', {retry: 'auto', retryScaler: 1, retryMaxCount: Infinity})"
+               (hy/reconnect))))))
+
   (testing "reconnect throws outside request context"
     (is (thrown? Exception (hy/reconnect)))))
