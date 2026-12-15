@@ -1287,7 +1287,8 @@
 
   (testing ":sse-retry is merged over the defaults, nil falling back to Datastar's"
     (is (= "@get('/hyper/events?tab-id=tab_1', {retry: 'error', retryInterval: 500, retryMaxCount: Infinity})"
-           (server/sse-connect-expr {:base-path "" :tab-id "tab_1"
+           (server/sse-connect-expr {:base-path ""
+                                     :tab-id    "tab_1"
                                      :sse-retry {:retry :error :retry-interval 500 :retry-scaler nil}}))))
 
   (testing "the page's data-init uses the same builder"
