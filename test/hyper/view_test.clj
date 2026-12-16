@@ -502,16 +502,20 @@
 
 #_{:clj-kondo/ignore [:hyper.purity/effect-in-render]}
 (deftest a-worker-spawned-in-a-reactive-body-stops-with-the-region
-  (let [stopped (promise)
+  (let [started (promise)
+        stopped (promise)
         [app*]  (live-tab (fn [_]
                             [:div (when @(h/tab-cursor :show? true)
                                     (h/reactive {:key :r} []
                                                 (h/spawn! (fn []
+                                                            (deliver started true)
                                                             (try (Thread/sleep 60000)
                                                                  (catch InterruptedException _
                                                                    (deliver stopped true)))))
                                                 [:p "r"]))]))]
     (render! app*)
+    ;; A worker stopped before its thread runs never calls its fn, so wait for it.
+    (is (deref started 2000 false))
     (is (not (realized? stopped)))
     (swap! app* assoc-in [:tabs "T" :data :show?] false)
     (render! app*)
