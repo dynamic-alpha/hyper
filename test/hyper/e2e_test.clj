@@ -201,6 +201,55 @@
      [:span {:id "rn-dump"} @n*]
      [:span {:id "rids-dump" :data-text "JSON.stringify($ids)"}]]))
 
+(defn- signal-rows-get
+  "Rows added by an action, each with an input bound to a signal keyed by the
+   row, named `:r0`, `:r1`: keys Datastar reports back as `r-0`, `r-1`."
+  [_]
+  (let [rows* (h/tab-cursor :rows [])]
+    [:main
+     [:button {:id            "add-row"
+               :data-on:click (h/action (swap! rows* #(conj % (keyword (str "r" (count %))))))}
+      "add"]
+     (for [row @rows*]
+       [:input {:id        (str "row-" (name row))
+                :type      "text"
+                :data-bind (h/signal [:rows row :vin] "")}])]))
+
+(def ^:private signal-round-trip-cases
+  [{:id "kebab" :path :user-name :default "init-kebab"}
+   {:id "camel" :path :firstName :default "init-camel"}
+   {:id "digit" :path :r0 :default "init-digit"}
+   {:id "hyphen-digit" :path :r-1 :default "init-hdigit"}
+   {:id "nested-digit" :path [:rows :r0 :vin] :default "init-ndigit"}
+   {:id "nested-hd" :path [:rows :r-1 :vin] :default "init-nhd"}
+   {:id "derived-like" :path :session-cols-0-width :default "init-derived"}])
+
+(defn- signal-round-trip-get
+  "Page declaring signals across naming edge cases with non-empty defaults to
+   pin Hyper's HTML declaration, client expression, action parsing, and SSE
+   signal patching directly against Datastar."
+  [_]
+  (let [n*          (h/tab-cursor :n 0)
+        last-read*  (h/tab-cursor :last-read nil)
+        local-r0    (h/local-signal :local-r0 "init-local-r0")
+        local-camel (h/local-signal :localCamel "init-local-camel")
+        sigs        (mapv (fn [{:keys [path default] :as c}]
+                            (assoc c :sig (h/signal path default)))
+                          signal-round-trip-cases)]
+    [:main
+     [:span {:id "rerender-n"} @n*]
+     [:span {:id "last-read"} (pr-str @last-read*)]
+     [:span {:id "rows-keys" :data-text "Object.keys($rows).sort().join(',')"}]
+     [:span {:id "local-r0" :data-text @local-r0}]
+     [:span {:id "local-camel" :data-text @local-camel}]
+     [:button {:id "rerender" :data-on:click (h/action (swap! n* inc))} "rerender"]
+     (for [{:keys [id sig]} sigs]
+       [:div {:id (str "case-" id)}
+        [:span {:id (str "val-" id) :data-text @sig}]
+        [:input {:id (str "in-" id) :type "text" :data-bind sig}]
+        [:button {:id (str "read-" id) :data-on:click (h/action (reset! last-read* [id @sig]))} "read"]
+        [:button {:id (str "write-" id) :data-on:click (h/action (reset! sig (str "srv-" id)))} "write"]])]))
+
 ;; Shared atom for testing reactive components — mutated from test code
 ;; to verify partial re-renders via SSE.
 (def ^:private reactive-clock* (atom "00:00"))
@@ -428,6 +477,8 @@
    ["/select-multi"  {:name :select-multi :title "Select Multiple" :get #'select-multi-get}]
    ["/cb-prechecked" {:name :cb-prechecked :title "Prechecked Array" :get #'cb-prechecked-get}]
    ["/cb-rerender"   {:name :cb-rerender :title "Rerender Array" :get #'cb-rerender-get}]
+   ["/signal-rows"       {:name :signal-rows :title "Signal Rows" :get #'signal-rows-get}]
+   ["/signal-round-trip" {:name :signal-round-trip :title "Signal Round Trip" :get #'signal-round-trip-get}]
    ["/watch-bootstrap"
     {:name  :watch-bootstrap
      :title "Watch Bootstrap"
@@ -1386,6 +1437,69 @@
           (is (str/includes? (str (w/text-content "#rids-dump")) "\"a\"")
               (str "array was clobbered by the re-render; saw "
                    (pr-str (w/text-content "#rids-dump")))))
+        (finally
+          (close-browser! browser-info))))))
+
+(deftest ^:e2e signal-keyed-by-row-keeps-what-was-typed-test
+  (testing "what's typed into a row's signal stays as rows are added, though the client reports `r0` back as `r-0`"
+    (let [browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str base-url "/signal-rows"))
+          (wait-for-sse)
+          (w/click "#add-row")
+          (is (wait-for-pred #(w/visible? "#row-r0") :timeout 5000))
+          (w/fill "#row-r0" "DUCT1234567890123")
+          (w/click "#add-row")
+          (is (wait-for-pred #(w/visible? "#row-r1") :timeout 5000))
+          (Thread/sleep 300)
+          (is (= "DUCT1234567890123" (w/eval-js "document.querySelector('#row-r0').value"))))
+        (finally
+          (close-browser! browser-info))))))
+
+(deftest ^:e2e signal-names-round-trip-through-datastar-test
+  (testing "signals with kebab, camelCase, digit, and hyphen-digit keys round-trip through live Datastar"
+    (let [browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str base-url "/signal-round-trip"))
+          (wait-for-sse)
+          ;; 1. HTML data-signals:...__ifmissing initializes the exact $jsName Datastar reads.
+          (doseq [{:keys [id default]} signal-round-trip-cases]
+            (is (wait-for-text (str "#val-" id) default)
+                (str "initial default for " id " should populate $" id)))
+          (is (wait-for-text "#local-r0" "init-local-r0"))
+          (is (wait-for-text "#local-camel" "init-local-camel"))
+          ;; No phantom hyphenated sibling keys (e.g. "r-0" beside "r0") in Datastar's signal tree.
+          (is (wait-for-text "#rows-keys" "r0,r1"))
+          ;; 2. Action deref reads the client-initialized default back via parse-signals.
+          (doseq [{:keys [id default]} signal-round-trip-cases]
+            (w/click (str "#read-" id))
+            (is (wait-for-text "#last-read" (pr-str [id default]))
+                (str "action read for " id " should receive initial default")))
+          ;; 3. Client edits survive a server re-render and are read accurately by actions.
+          (w/fill "#in-nested-digit" "EDITED-0")
+          (w/fill "#in-nested-hd" "EDITED-1")
+          (w/fill "#in-derived-like" "EDITED-DERIVED")
+          (w/click "#rerender")
+          (is (wait-for-text "#rerender-n" "1"))
+          (is (= "EDITED-0" (w/text-content "#val-nested-digit")))
+          (is (= "EDITED-1" (w/text-content "#val-nested-hd")))
+          (is (= "EDITED-DERIVED" (w/text-content "#val-derived-like")))
+          (is (= "r0,r1" (w/text-content "#rows-keys")))
+          (w/click "#read-nested-digit")
+          (is (wait-for-text "#last-read" (pr-str ["nested-digit" "EDITED-0"])))
+          (w/click "#read-nested-hd")
+          (is (wait-for-text "#last-read" (pr-str ["nested-hd" "EDITED-1"])))
+          ;; 4. Server-side (reset! sig ...) patches the exact Datastar signal on the client.
+          (w/click "#write-nested-digit")
+          (is (wait-for-text "#val-nested-digit" "srv-nested-digit"))
+          (w/click "#write-derived-like")
+          (is (wait-for-text "#val-derived-like" "srv-derived-like")))
         (finally
           (close-browser! browser-info))))))
 

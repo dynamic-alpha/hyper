@@ -24,13 +24,19 @@
     (is (= "a.b.c" (signal/signal-js-name [:a :b :c])))))
 
 (deftest signal-html-name-test
-  (testing "keyword → kebab-case (Datastar auto-converts)"
+  (testing "keyword → Datastar HTML attribute suffix (inverse of Datastar's /-[a-z]/g camel)"
     (is (= "name" (signal/signal-html-name :name)))
-    (is (= "user-name" (signal/signal-html-name :user-name))))
+    (is (= "user-name" (signal/signal-html-name :user-name)))
+    (is (= "user-name" (signal/signal-html-name :userName)))
+    (is (= "r0" (signal/signal-html-name :r0)))
+    (is (= "r0" (signal/signal-html-name :r-0)))
+    (is (= "session-cols0-width" (signal/signal-html-name :session-cols-0-width))))
 
-  (testing "vector path → dot-notation kebab-case"
+  (testing "vector path → dot-notation Datastar HTML attribute suffix"
     (is (= "user.name" (signal/signal-html-name [:user :name])))
-    (is (= "user-profile.first-name" (signal/signal-html-name [:user-profile :first-name])))))
+    (is (= "user-profile.first-name" (signal/signal-html-name [:user-profile :first-name])))
+    (is (= "rows.r0.vin" (signal/signal-html-name [:rows :r0 :vin])))
+    (is (= "rows.r0.vin" (signal/signal-html-name [:rows :r-0 :vin])))))
 
 ;; ---------------------------------------------------------------------------
 ;; Value encoding
@@ -227,6 +233,31 @@
 ;; ---------------------------------------------------------------------------
 ;; Signal declaration accumulator
 ;; ---------------------------------------------------------------------------
+
+(deftest canonical-signal-path-test
+  (testing "a key comes back as Datastar reports it"
+    (is (= :user-name (signal/canonical-signal-path :user-name)))
+    (is (= :r-0 (signal/canonical-signal-path :r0)))
+    (is (= [:rows :r-0 :vin] (signal/canonical-signal-path [:rows :r0 :vin])))
+    (is (= [:user-name] (signal/canonical-signal-path [:userName])))))
+
+(deftest signal-path-round-trip-test
+  (testing "a signal whose key the client reports back differently reads and stores what the client sent"
+    (let [app-state* (atom (state/init-state))
+          tab-id     "tab_rt"]
+      (state/get-or-create-tab! app-state* "ses_1" tab-id)
+      (binding [context/*request*          {:hyper/session-id "ses_1"
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*declared-signals* (atom [])]
+        (let [sig (h/signal [:rows :r0 :vin] "default-vin")]
+          (is (= "rows.r0.vin" (str sig)) "the client's name is unchanged")
+          (is (= {:rows {:r-0 {:vin "default-vin"}}} (get-in @app-state* [:tabs tab-id :signals])))
+          (is (= [:rows :r-0 :vin] (:path (first @context/*declared-signals*))))
+          (is (= "rows.r0.vin" (:html-name (first @context/*declared-signals*)))
+              "HTML attribute avoids hyphen-before-digit so Datastar initializes rows.r0.vin")
+          (binding [context/*signals* (signal/parse-signals "{\"rows\":{\"r0\":{\"vin\":\"DUCT1234567890123\"}}}")]
+            (is (= "DUCT1234567890123" @sig))))))))
 
 (deftest declared-signals-accumulation-test
   (testing "signal adds declaration to *declared-signals* during render"

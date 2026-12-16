@@ -44,14 +44,34 @@
 
 (defn signal-html-name
   "Convert a keyword or keyword vector path to the HTML attribute suffix
-   for data-signals.  Datastar auto-converts hyphens to camelCase.
-   :user-name       → \"user-name\"
-   [:user :name]    → \"user.name\"
+   for data-signals.  Datastar converts hyphens only before lowercase ASCII
+   letters (`/-[a-z]/g`) to camelCase, so we invert `signal-js-name` by
+   inserting a hyphen only before uppercase ASCII letters:
+   :user-name                  → \"user-name\"   (Datastar → userName)
+   :userName                   → \"user-name\"   (Datastar → userName)
+   :r0 / :r-0                  → \"r0\"          (Datastar → r0)
+   [:rows :r0 :vin]            → \"rows.r0.vin\" (Datastar → rows.r0.vin)
    [:user-profile :first-name] → \"user-profile.first-name\""
   [path]
-  (if (keyword? path)
-    (name path)
-    (str/join "." (map name path))))
+  (str/replace (signal-js-name path)
+               #"([A-Z])"
+               #(str "-" (str/lower-case (second %)))))
+
+(defn canonical-signal-path
+  "`path` (a keyword or keyword vector) with each key as Datastar reports it
+   back: through one kebab→camelCase→kebab round trip, the way `parse-signals`
+   reads a request's signals.  `:r0` comes back as `:r-0`, so a signal at
+   `[:rows :r0]` is stored and declared at `[:rows :r-0]`, where the value
+   the client sends for it lands, instead of under a second key that
+   serializes to the same name."
+  [path]
+  (let [canonical (fn [k]
+                    (keyword
+                      (-memoized->kebab-case-string
+                        (-memoized->camelCaseString (name k)))))]
+    (if (keyword? path)
+      (canonical path)
+      (mapv canonical path))))
 
 (defn- signal-store-path
   "Normalize a signal path (keyword or keyword vector) to a vector
@@ -335,7 +355,8 @@
   "Create a Signal for the given path and register it in tab state and
    the render-time declaration accumulator."
   [app-state* tab-id path default-val]
-  (let [js-name (signal-js-name path)
+  (let [path    (canonical-signal-path path)
+        js-name (signal-js-name path)
         html-nm (signal-html-name path)
         st-path (signal-store-path path)
         signal  (->Signal js-name html-nm st-path app-state* tab-id default-val)]

@@ -158,6 +158,12 @@
 - Large components - A `defc` with more than 64KB of compiled JavaScript or
   about 2000 source map segments no longer fails to compile.
 
+- Signal paths - A signal whose path has a key Datastar reports back
+  differently, as `(h/signal [:rows :r0 :vin] "")`, whose `r0` comes back as
+  `:r-0`, is stored under the key the client's value arrives at. Before, the
+  server kept the default under `:r0` beside the client's value under `:r-0`,
+  both sent as `r0`, so a patch could reset what was typed to the default.
+
 ## 0.4.0 — 2026-11-16
 
 ### Upgrading
