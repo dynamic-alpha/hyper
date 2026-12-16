@@ -1159,35 +1159,37 @@
   (testing "core re-exports the connection signals and token set from hyper.signal"
     (is (identical? signal/connected?* hy/connected?*))
     (is (identical? signal/connection* hy/connection*))
+    (is (identical? signal/connection-retries* hy/connection-retries*))
     (is (identical? signal/navigating?* hy/navigating?*))
     (is (= signal/connection-states hy/connection-states))))
 
+(deftest test-create-handler-sse-options
+  (testing "create-handler forwards :sse-retry and :open-when-hidden? to server/create-handler"
+    (let [app-state* (atom (state/init-state))
+          routes     [["/" {:name :home :get (fn [_req] [:div "Home"])}]]
+          handler    (hy/create-handler routes
+                                        :app-state app-state*
+                                        :open-when-hidden? false
+                                        :sse-retry {:retry :error :retry-interval 2000})
+          body       (:body (handler {:uri "/" :request-method :get}))]
+      (is (false? (:open-when-hidden? @app-state*)))
+      (is (= {:retry :error :retry-interval 2000} (:sse-retry @app-state*)))
+      (is (not (clojure.string/includes? body "openWhenHidden")))
+      (is (clojure.string/includes? body "retry: &apos;error&apos;"))
+      (is (clojure.string/includes? body "retryInterval: 2000"))))
+
+  (testing "create-handler validates :sse-retry"
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #":sse-retry"
+                          (hy/create-handler [["/" {:name :home :get (fn [_] [:div])}]]
+                                             :sse-retry {:retry :bogus})))))
+
 (deftest test-reconnect
-  (testing "reconnect returns the SSE @get expression for this tab"
-    (let [app-state* (atom (assoc (state/init-state)
-                                  :base-path "" :open-when-hidden? true))]
+  (testing "reconnect returns the immediate body reconnect call"
+    (let [app-state* (atom (state/init-state))]
       (binding [context/*request* {:hyper/session-id "s1"
                                    :hyper/tab-id     "tab_abc"
                                    :hyper/app-state  app-state*}]
-        (is (= "@get('/hyper/events?tab-id=tab_abc', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
-               (hy/reconnect))))))
-
-  (testing "reconnect honors :base-path and :open-when-hidden? false"
-    (let [app-state* (atom (assoc (state/init-state)
-                                  :base-path "/app" :open-when-hidden? false))]
-      (binding [context/*request* {:hyper/session-id "s1"
-                                   :hyper/tab-id     "tab_xyz"
-                                   :hyper/app-state  app-state*}]
-        (is (= "@get('/app/hyper/events?tab-id=tab_xyz', {retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
-               (hy/reconnect))))))
-
-  (testing "reconnect honors :sse-retry"
-    (let [app-state* (atom (assoc (state/init-state)
-                                  :base-path "" :open-when-hidden? false :sse-retry {:retry :auto}))]
-      (binding [context/*request* {:hyper/session-id "s1"
-                                   :hyper/tab-id     "tab_xyz"
-                                   :hyper/app-state  app-state*}]
-        (is (= "@get('/hyper/events?tab-id=tab_xyz', {retry: 'auto', retryScaler: 1, retryMaxCount: Infinity})"
+        (is (= "window.hyper.reconnect(0)"
                (hy/reconnect))))))
 
   (testing "reconnect throws outside request context"

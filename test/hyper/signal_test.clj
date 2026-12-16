@@ -446,13 +446,15 @@
 (deftest connection-render-deref-test
   (testing "in render context, connection signals deref to their $-expression"
     (is (= "$_hyperConnected" @signal/connected?*))
-    (is (= "$_hyperConnection" @signal/connection*))))
+    (is (= "$_hyperConnection" @signal/connection*))
+    (is (= "$_hyperConnectionRetries" @signal/connection-retries*))))
 
 (deftest connection-action-deref-throws-test
   (testing "in action context, connection signals throw (client-only)"
     (binding [context/*signals* {}]
       (is (thrown? clojure.lang.ExceptionInfo @signal/connected?*))
-      (is (thrown? clojure.lang.ExceptionInfo @signal/connection*)))))
+      (is (thrown? clojure.lang.ExceptionInfo @signal/connection*))
+      (is (thrown? clojure.lang.ExceptionInfo @signal/connection-retries*)))))
 
 (deftest connection-states-test
   (testing "the documented token set"
@@ -460,25 +462,30 @@
            signal/connection-states))))
 
 (deftest connection-attrs-test
-  (testing "connection-attrs declares both signals and the lifecycle handler"
+  (testing "connection-attrs declares all connection signals and the lifecycle handler"
     (let [attrs (signal/connection-attrs)]
       (is (= "'connecting'"
              (get attrs (keyword "data-signals:_hyper-connection__ifmissing"))))
       (is (= "true"
              (get attrs (keyword "data-signals:_hyper-connected__ifmissing"))))
+      (is (= "0"
+             (get attrs (keyword "data-signals:_hyper-connection-retries__ifmissing"))))
       (let [js (get attrs (keyword "data-on:datastar-fetch"))]
         ;; isolates the SSE connection from action POSTs
         (is (clojure.string/includes? js "evt.detail.el === el"))
         ;; healthy stream: the server accepted it, not merely a request started
         (is (clojure.string/includes?
-              js "evt.detail.type === 'datastar-hyper-connected' ? (el._hyperRetries = 0, $_hyperConnection = 'open', $_hyperConnected = true)"))
+              js "evt.detail.type === 'datastar-hyper-connected' ? ($_hyperConnectionRetries = 0, $_hyperConnection = 'open', $_hyperConnected = true)"))
         (is (not (clojure.string/includes? js "'started' ? ($_hyperConnection")))
         ;; a reconnect that failed: the second retry since the stream was open
         (is (clojure.string/includes?
-              js "'retrying' ? ((el._hyperRetries = (el._hyperRetries || 0) + 1) > 1 && ($_hyperConnection = 'reconnecting', $_hyperConnected = false))"))
+              js "'retrying' ? (($_hyperConnectionRetries = $_hyperConnectionRetries + 1) > 1 && ($_hyperConnection = 'reconnecting', $_hyperConnected = false))"))
         ;; terminal failure
         (is (clojure.string/includes?
-              js "'retries-failed' ? ($_hyperConnection = 'error', $_hyperConnected = false)"))))))
+              js "'retries-failed' ? ($_hyperConnection = 'error', $_hyperConnected = false)"))
+        ;; clean end of stream with no active replacement -> :closed (without clobbering :error)
+        (is (clojure.string/includes?
+              js "'finished' ? ((el._hyperActive = Math.max(0, (el._hyperActive || 1) - 1)) === 0 && $_hyperConnection !== 'error' && ($_hyperConnection = 'closed', $_hyperConnected = false))"))))))
 
 (deftest navigating-deref-test
   (testing "in render context, navigating?* derefs to its $-expression"

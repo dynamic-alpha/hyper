@@ -701,6 +701,18 @@
   "The set of keyword tokens `connection*` may hold."
   signal/connection-states)
 
+(def connection-retries*
+  "Static client-only integer signal holding the number of SSE reconnect
+   attempts since the stream was last opened (0 while healthy).  Resets to 0
+   when the server accepts the stream.
+
+   Deref in render/`expr` yields its Datastar expression; deref in an action
+   throws.
+
+     [:span {:data-show (h/expr (> @h/connection-retries* 0))}
+      \"Reconnecting…\"]"
+  signal/connection-retries*)
+
 (def navigating?*
   "Static client-only boolean signal — true from the moment a client-side
    navigation starts (a `navigate` link click, browser back/forward, or an
@@ -716,7 +728,7 @@
 (defn reconnect
   "Return a Datastar expression that re-opens this tab's SSE connection, for
    binding to an event attribute — e.g. a \"Retry\" button shown when
-   `connection*` is `:error`:
+   `connection*` is `:error` or `:closed`:
 
      [:button {:data-on:click (h/reconnect)} \"Retry\"]
 
@@ -726,15 +738,13 @@
    the connection states Datastar does not auto-retry (`:error` / `:closed`).
    When the server no longer has the tab, the page reloads instead.
 
-   Reuses the exact same `@get` the page booted with (endpoint, base-path, and
-   fetch options), so the two can't drift.  Must be called in render
-   context."
+   Re-runs `<body>`'s `data-init` immediately via `window.hyper.reconnect(0)`
+   so it reuses the exact `@get` the page booted with (endpoint, base-path,
+   and fetch options) and keeps `connection*` / `connected?*` in sync.  Must
+   be called in render context."
   []
-  (let [{:keys [tab-id app-state*]} (context/require-context! "reconnect")]
-    (server/sse-connect-expr {:base-path         (get @app-state* :base-path "")
-                              :tab-id            tab-id
-                              :open-when-hidden? (get @app-state* :open-when-hidden? true)
-                              :sse-retry         (:sse-retry @app-state*)})))
+  (context/require-context! "reconnect")
+  "window.hyper.reconnect(0)")
 
 ;; ---------------------------------------------------------------------------
 ;; Client param support for actions
@@ -1036,6 +1046,15 @@
                           the full source and path of each file that defines one.
                           Use in development only. Default false.
    - :head              — Hiccup nodes appended to the HTML <head>, or (fn [req] ...) -> hiccup
+   - :open-when-hidden? — Keep the SSE connection open when the browser tab is hidden
+                          (default true). When false, Datastar closes the connection on
+                          tab hide and reopens it when the tab becomes visible.
+   - :sse-retry         — Map of Datastar's retry options for the SSE connection, merged
+                          over `{:retry :always :retry-max-count ##Inf}` (using Datastar's
+                          exponential backoff defaults of 1s interval, 2x scaler, 30s max
+                          wait): `:retry` (`:auto`, `:error`, `:always`, or `:never`),
+                          `:retry-interval`, `:retry-scaler`, `:retry-max-wait`, and
+                          `:retry-max-count`.  A key set to nil uses Datastar's default.
    - :webkit-sse-shim?  — Inject a small client shim (into <head>, only for WebKit/Safari
                           user agents) that routes the GET render stream through a native
                           EventSource instead of fetch+ReadableStream, working around a
@@ -1157,6 +1176,8 @@
                            upload-expires-in (assoc :upload-expires-in upload-expires-in)
                            ;; `contains?` so an explicit `false` is honored while
                            ;; absence lets the server default (true) apply.
+                           (contains? opts :open-when-hidden?) (assoc :open-when-hidden? (:open-when-hidden? opts))
+                           (contains? opts :sse-retry) (assoc :sse-retry (:sse-retry opts))
                            (contains? opts :webkit-sse-shim?) (assoc :webkit-sse-shim? (:webkit-sse-shim? opts))
                            ;; `contains?` so an explicit `:not-found nil` (disable) is honored.
                            (contains? opts :not-found) (assoc :not-found (:not-found opts))

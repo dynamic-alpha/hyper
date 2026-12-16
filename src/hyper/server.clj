@@ -1339,8 +1339,9 @@
      `data-hyper-render-version`.
    - hyper.upload(formData, opts): posts a multipart upload to opts.url with
      the tab id and the render opts.el was made on.
-   - hyper.reconnect(): re-opens the tab's event stream with the `@get` the
-     page booted with, after a random delay of 1 to 2 seconds.
+   - hyper.reconnect(delayMs): re-opens the tab's event stream with the `@get`
+     the page booted with, immediately when `delayMs === 0`, else after
+     `delayMs` (defaulting to a random delay of 1 to 2 seconds).
    - An upload or back/forward navigation answered with a
      `{\"redirect\": url}` body loads url.
    - MutationObserver on #hyper-app watches data-hyper-url attribute changes
@@ -1363,11 +1364,17 @@
 (function() {
   window.hyper = window.hyper || {};
   // Setting data-init, even to its own value, has Datastar run it again.
-  // The delay spreads out the reconnects of a server's tabs.
-  window.hyper.reconnect = function() {
-    setTimeout(function() {
+  // The default random delay spreads out the reconnects of a server's tabs;
+  // passing 0 reconnects immediately (used by h/reconnect).
+  window.hyper.reconnect = function(delayMs) {
+    var reopen = function() {
       document.body.setAttribute('data-init', document.body.getAttribute('data-init'));
-    }, 1000 + Math.random() * 1000);
+    };
+    if (delayMs === 0) {
+      reopen();
+    } else {
+      setTimeout(reopen, delayMs == null ? 1000 + Math.random() * 1000 : delayMs);
+    }
   };
   // A response body of {redirect: url} sends the tab to url with a full page
   // load.  Returns whether it did.
@@ -1587,10 +1594,10 @@ action({
 (def default-sse-retry
   "The retry options of the SSE connection, in `:sse-retry` of
    `create-handler`: retried also when the server ends the stream
-   (`:retry :always`), as when it restarts, a second after it ends or a try
-   fails (`:retry-scaler 1`), and for as long as the server stays down."
+   (`:retry :always`), as when it restarts, with Datastar's exponential
+   backoff (1s initial interval, 2x scaler, 30s max wait), and for as long as
+   the server stays down (`:retry-max-count ##Inf`)."
   {:retry           :always
-   :retry-scaler    1
    :retry-max-count ##Inf})
 
 (def ^:private sse-retry-keys
@@ -1600,28 +1607,75 @@ action({
    [:retry-max-wait "retryMaxWait"]
    [:retry-max-count "retryMaxCount"]])
 
+(def ^:private sse-retry-key-set
+  (set (map first sse-retry-keys)))
+
+(def ^:private valid-sse-retry-modes
+  #{:auto :error :always :never})
+
+(defn- finite-number? [v]
+  (and (number? v)
+       (not (Double/isNaN (double v)))
+       (not (Double/isInfinite (double v)))))
+
+(defn validate-sse-retry!
+  "Validate `:sse-retry` options for `create-handler` / `sse-connect-expr`.
+   Throws `ex-info` on invalid type, unknown keys, or out-of-range values."
+  [sse-retry]
+  (when (some? sse-retry)
+    (when-not (map? sse-retry)
+      (throw (ex-info ":sse-retry must be a map, such as {:retry-interval 2000}."
+                      {:sse-retry sse-retry})))
+    (when-let [unknown (seq (remove sse-retry-key-set (keys sse-retry)))]
+      (throw (ex-info (str "Unknown :sse-retry key(s): " (pr-str (vec unknown))
+                           ". Allowed keys: " (pr-str (mapv first sse-retry-keys)))
+                      {:sse-retry sse-retry :unknown (vec unknown)})))
+    (when-let [mode (:retry sse-retry)]
+      (when-not (contains? valid-sse-retry-modes mode)
+        (throw (ex-info (str ":sse-retry :retry must be one of " (pr-str valid-sse-retry-modes)
+                             " (or nil), got " (pr-str mode))
+                        {:sse-retry sse-retry :retry mode}))))
+    (doseq [k     [:retry-interval :retry-max-wait]
+            :let  [v (get sse-retry k)]
+            :when (some? v)]
+      (when-not (and (finite-number? v) (not (neg? v)))
+        (throw (ex-info (str ":sse-retry " k " must be a non-negative finite number (or nil), got " (pr-str v))
+                        {:sse-retry sse-retry k v}))))
+    (when-let [v (:retry-scaler sse-retry)]
+      (when-not (and (finite-number? v) (pos? v))
+        (throw (ex-info (str ":sse-retry :retry-scaler must be a positive finite number (or nil), got " (pr-str v))
+                        {:sse-retry sse-retry :retry-scaler v}))))
+    (when-let [v (:retry-max-count sse-retry)]
+      (when-not (and (number? v) (not (Double/isNaN (double v))) (not (neg? v)))
+        (throw (ex-info (str ":sse-retry :retry-max-count must be a non-negative number or ##Inf (or nil), got " (pr-str v))
+                        {:sse-retry sse-retry :retry-max-count v}))))))
+
 (defn- js-fetch-option-value [v]
-  (cond (keyword? v)  (str "'" (name v) "'")
-        (= ##Inf v)   "Infinity"
-        :else         (str v)))
+  (cond (keyword? v) (str "'" (name v) "'")
+        (string? v)  (signal/clj->js-literal v)
+        (= ##Inf v)  "Infinity"
+        :else        (str v)))
 
 (defn sse-connect-expr
   "The Datastar `@get` expression that opens (or re-opens) this tab's SSE
-   connection.  Shared by the initial `<body>` `data-init` and `h/reconnect`
-   so the two can never drift in endpoint, base-path, or fetch options.
+   connection.  Used by the initial `<body>` `data-init` (and re-run by
+   `window.hyper.reconnect` / `h/reconnect`), so endpoint, base-path, and
+   fetch options can never drift.
 
    `sse-retry` is merged over `default-sse-retry`; a key set to nil falls
    back to Datastar's default."
   [{:keys [base-path tab-id open-when-hidden? sse-retry]}]
-  (let [retry (merge default-sse-retry sse-retry)]
-    (str "@get('" base-path "/hyper/events?tab-id=" tab-id "', {"
-         (->> (concat (when open-when-hidden? ["openWhenHidden: true"])
-                      (for [[k js-k] sse-retry-keys
-                            :let     [v (get retry k)]
-                            :when    (some? v)]
-                        (str js-k ": " (js-fetch-option-value v))))
-              (clojure.string/join ", "))
-         "})")))
+  (validate-sse-retry! sse-retry)
+  (let [retry    (merge default-sse-retry sse-retry)
+        opt-strs (concat (when open-when-hidden? ["openWhenHidden: true"])
+                         (for [[k js-k] sse-retry-keys
+                               :let     [v (get retry k)]
+                               :when    (some? v)]
+                           (str js-k ": " (js-fetch-option-value v))))]
+    (str "@get('" base-path "/hyper/events?tab-id=" tab-id "'"
+         (when (seq opt-strs)
+           (str ", {" (clojure.string/join ", " opt-strs) "}"))
+         ")")))
 
 (defn- page-response
   "Assemble a full HTML document Ring response from a render-tab result.
@@ -2141,12 +2195,12 @@ action({
                         on tab hide and reopens it when the tab becomes visible.
    - :sse-retry         Map of Datastar's retry options for the SSE connection,
                         merged over `default-sse-retry` (`{:retry :always
-                        :retry-scaler 1 :retry-max-count ##Inf}`): `:retry`
-                        (`:auto`, `:error`, `:always` or `:never`),
-                        `:retry-interval`, `:retry-scaler`, `:retry-max-wait`
-                        and `:retry-max-count`.  A key set to nil uses
-                        Datastar's default, e.g. `{:retry-scaler nil}` for its
-                        exponential backoff.
+                        :retry-max-count ##Inf}`, using Datastar's exponential
+                        backoff defaults of 1s interval, 2x scaler, 30s max
+                        wait): `:retry` (`:auto`, `:error`, `:always` or
+                        `:never`), `:retry-interval`, `:retry-scaler`,
+                        `:retry-max-wait` and `:retry-max-count`.  A key set
+                        to nil uses Datastar's default.
    - :webkit-sse-shim?  Inject a small client shim (into <head>, only for
                         WebKit/Safari user agents) that routes the GET render
                         stream through a native EventSource instead of
@@ -2244,6 +2298,7 @@ action({
                               upload-expires-in   3600}
                        :as   opts}]
    (br/check-setting (:brotli opts))
+   (validate-sse-retry! (:sse-retry opts))
    (when-not (or (nil? session) (map? session))
      (throw (ex-info ":session must be a map, such as {:cookie {:same-site :strict}}."
                      {:session session})))

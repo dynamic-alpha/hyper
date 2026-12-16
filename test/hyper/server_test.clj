@@ -1277,19 +1277,41 @@
       (is (= 5000 (:disconnect-grace-ms @app-state*))))))
 
 (deftest test-sse-connect-expr
-  (testing "builds the SSE @get expression shared by data-init and reconnect"
-    (is (= "@get('/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
+  (testing "builds the SSE @get expression with exponential backoff defaults"
+    (is (= "@get('/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryMaxCount: Infinity})"
            (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :open-when-hidden? true})))
-    (is (= "@get('/hyper/events?tab-id=tab_1', {retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
+    (is (= "@get('/hyper/events?tab-id=tab_1', {retry: 'always', retryMaxCount: Infinity})"
            (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :open-when-hidden? false})))
-    (is (= "@get('/app/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryScaler: 1, retryMaxCount: Infinity})"
+    (is (= "@get('/app/hyper/events?tab-id=tab_1', {openWhenHidden: true, retry: 'always', retryMaxCount: Infinity})"
            (server/sse-connect-expr {:base-path "/app" :tab-id "tab_1" :open-when-hidden? true}))))
 
   (testing ":sse-retry is merged over the defaults, nil falling back to Datastar's"
     (is (= "@get('/hyper/events?tab-id=tab_1', {retry: 'error', retryInterval: 500, retryMaxCount: Infinity})"
            (server/sse-connect-expr {:base-path ""
                                      :tab-id    "tab_1"
-                                     :sse-retry {:retry :error :retry-interval 500 :retry-scaler nil}}))))
+                                     :sse-retry {:retry :error :retry-interval 500}})))
+    (is (= "@get('/hyper/events?tab-id=tab_1')"
+           (server/sse-connect-expr {:base-path ""
+                                     :tab-id    "tab_1"
+                                     :sse-retry {:retry nil :retry-max-count nil}}))))
+
+  (testing "invalid :sse-retry options are rejected"
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry :always})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry {:unknown-key 1}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry {:retry "always"}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry {:retry :sometimes}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry {:retry-interval -1}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry {:retry-scaler 0}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry {:retry-max-wait ##Inf}})))
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (server/sse-connect-expr {:base-path "" :tab-id "tab_1" :sse-retry {:retry-max-count -1}}))))
 
   (testing "the page's data-init uses the same builder"
     (let [app-state* (atom (state/init-state))
@@ -1302,13 +1324,18 @@
       ;; :open-when-hidden? is stashed so reconnect can reproduce it
       (is (true? (:open-when-hidden? @app-state*)))))
 
-  (testing ":sse-retry reaches the page's data-init and is stashed for reconnect"
+  (testing ":sse-retry reaches the page's data-init and is stashed"
     (let [app-state* (atom (state/init-state))
           routes     [["/" {:name :home :get (fn [_req] [:div "Home"])}]]
-          handler    (server/create-handler routes app-state* {:sse-retry {:retry-scaler 2}})
+          handler    (server/create-handler routes app-state* {:sse-retry {:retry-scaler 1}})
           body       (:body (handler {:uri "/" :request-method :get}))]
-      (is (string/includes? body "retryScaler: 2"))
-      (is (= {:retry-scaler 2} (:sse-retry @app-state*))))))
+      (is (string/includes? body "retryScaler: 1"))
+      (is (= {:retry-scaler 1} (:sse-retry @app-state*)))))
+
+  (testing "webkit SSE shim forwards the datastar-hyper-connected event"
+    (let [shim (slurp (clojure.java.io/resource "hyper/webkit_sse_shim.js"))]
+      (is (string/includes? shim "\"datastar-hyper-connected\""))
+      (is (not (string/includes? shim "\"connected\""))))))
 
 (deftest test-rendered-page-wires-connection-signals
   (testing "an initial page load declares the connection signals + handler on <body>"
@@ -1318,6 +1345,7 @@
           body       (:body (handler {:uri "/" :request-method :get}))]
       (is (string/includes? body "data-signals:_hyper-connection__ifmissing"))
       (is (string/includes? body "data-signals:_hyper-connected__ifmissing"))
+      (is (string/includes? body "data-signals:_hyper-connection-retries__ifmissing"))
       (is (string/includes? body "data-on:datastar-fetch"))
       (is (string/includes? body "evt.detail.el === el"))
       (testing "data-init comes after the fetch listener, so it sees the SSE `started` event"

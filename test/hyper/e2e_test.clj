@@ -408,7 +408,9 @@
   [:div
    [:h1 "Test Reconnect"]
    [:button#retry {:data-on:click (h/reconnect)} "Retry"]
-   [:span#connection {:data-text (h/expr @h/connection*)}]])
+   [:span#connection {:data-text (h/expr @h/connection*)}]
+   [:span#connected {:data-text (h/expr (str @h/connected?*))}]
+   [:span#retries {:data-text (h/expr @h/connection-retries*)}]])
 
 (defn- sign-out-get [_]
   (let [user* (h/session-cursor :user "none")
@@ -2202,6 +2204,8 @@
             (reset! blocked true)
             ((:stop! renderer))
             (is (wait-for-text "#connection" "reconnecting"))
+            (is (wait-for-pred #(>= (parse-long (or (w/text-content "#retries") "0")) 2) :timeout 5000)
+                "connection-retries* counts failed reconnect attempts")
             ;; the reconnect and Datastar's first retries fail meanwhile
             (Thread/sleep 2500)
             (is (not-any? #{"open"} (eval-js "window.__connection"))
@@ -2209,9 +2213,48 @@
             (reset! blocked false)
             (is (wait-for-text "#connection" "open" :timeout 10000)
                 "open once the server answers")
+            (is (wait-for-text "#retries" "0" :timeout 5000)
+                "connection-retries* resets to 0 once open")
             (is (wait-for-pred #(stream-reattached? tab-id renderer)))))
         (finally
           (close-browser! browser-info))))))
+
+(deftest ^:e2e connection-closed-and-manual-reconnect-test
+  (testing "under :sse-retry {:retry :never}, a cleanly ended stream transitions
+            connection* to :closed, and clicking h/reconnect restores :open"
+    (let [local-state* (atom (state/init-state))
+          local-port   18766
+          local-url    (str "http://localhost:" local-port)
+          handler      (h/create-handler
+                         [["/reconnect" {:name :reconnect :title "Reconnect" :get #'reconnect-get}]]
+                         :app-state local-state*
+                         :sse-retry {:retry :never})
+          stop-srv     (h/start! handler {:port local-port})
+          browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str local-url "/reconnect"))
+          (wait-for-sse)
+          (is (wait-for-text "#connection" "open"))
+          (is (wait-for-text "#connected" "true"))
+          (let [tab-id   (body-tab-id)
+                renderer (get-in @local-state* [:tabs tab-id :renderer])]
+            ((:stop! renderer))
+            (is (wait-for-text "#connection" "closed" :timeout 5000)
+                "stream ended without retrying transitions to :closed")
+            (is (wait-for-text "#connected" "false" :timeout 5000))
+            (w/click "#retry")
+            (is (wait-for-text "#connection" "open" :timeout 5000)
+                "h/reconnect re-triggers body data-init so connection* returns to :open")
+            (is (wait-for-text "#connected" "true" :timeout 5000))
+            (is (wait-for-pred #(let [cur (get-in @local-state* [:tabs tab-id :renderer])]
+                                  (and (some? cur) (not (identical? cur renderer))))
+                               :timeout 5000))))
+        (finally
+          (close-browser! browser-info)
+          (h/stop! stop-srv))))))
 
 (deftest ^:e2e connection-stays-open-across-a-reconnect-test
   (testing "connection* stays :open while the page reconnects to a server

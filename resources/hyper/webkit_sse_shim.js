@@ -31,7 +31,7 @@
 
     // hyper's SSE event types over the render stream.  Named events must be
     // enumerated because EventSource has no wildcard listener.
-    var EVENTS = ["datastar-patch-elements", "datastar-patch-signals", "connected"];
+    var EVENTS = ["datastar-patch-elements", "datastar-patch-signals", "datastar-hyper-connected"];
 
     function isEventsGet(input, init) {
       var url = typeof input === "string" ? input : (input && input.url) || "";

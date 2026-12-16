@@ -599,8 +599,7 @@
    - :open         — connected and streaming
    - :reconnecting — dropped; Datastar is retrying
    - :error        — retries exhausted / terminal failure
-   - :closed       — intentionally closed (e.g. a hidden tab under
-                     `:open-when-hidden? false`)"
+   - :closed       — stream ended cleanly without retrying (e.g. `:retry :never`)"
   #{:connecting :open :reconnecting :error :closed})
 
 (def connection*
@@ -615,23 +614,39 @@
   (->LocalSignal "_hyperConnection" "_hyper-connection" :connecting))
 
 (def connected?*
-  "Static client-only boolean signal: true while the SSE connection is healthy.
-   Sugar for the common case; equivalent to `(= @connection* :open)`.
+  "Static client-only boolean signal: true while the SSE connection is healthy
+   (or connecting on initial paint), false while reconnecting, closed, or in
+   error.
 
      [:div {:data-show (h/expr (not @h/connected?*))} \"Offline\"]"
   (->LocalSignal "_hyperConnected" "_hyper-connected" true))
+
+(def connection-retries*
+  "Static client-only integer signal holding the number of SSE reconnect
+   attempts since the stream was last opened (0 while healthy).  Resets to 0
+   when the server accepts the stream.
+
+   Use it alongside `connection*` to show progress or react on the first
+   retry before `connection*` transitions to `:reconnecting`:
+
+     [:span {:data-show (h/expr (> @h/connection-retries* 0))}
+      \"Reconnecting…\"]"
+  (->LocalSignal "_hyperConnectionRetries" "_hyper-connection-retries" 0))
 
 ;; datastar-fetch event detail.type -> connection token (wire string).
 ;; The stream is open once the server accepted it, sending its first event
 ;; (see `format-connected-event`), not when the request starts: one that
 ;; fails, as while the server is down, would otherwise flip it to :open until
-;; the failure.  Datastar retries the stream
-;; when it fails and when the server ends it (`retry: 'always'`, see
-;; `hyper.server/sse-connect-expr`), dispatching `retrying` either way, so the
-;; first `retrying` after the stream was open changes nothing: only a second
-;; one, a reconnect that failed, means the server is gone.  So a restart the
-;; page reconnects across at once never shows :reconnecting.  `error` means
-;; the stream is no longer healthy; `retries-failed` is terminal.
+;; the failure.  Datastar retries the stream when it fails and when the server
+;; ends it (`retry: 'always'`, see `hyper.server/sse-connect-expr`),
+;; dispatching `retrying` either way, so the first `retrying` after the stream
+;; was open increments `connection-retries*` without flipping `connection*`:
+;; only a second one, a reconnect that failed, marks `:reconnecting`.  So a
+;; restart the page reconnects across at once never flashes `:reconnecting`,
+;; while UIs that want immediate awareness can watch `connection-retries*`.
+;; `error` means the stream is no longer healthy; `retries-failed` is terminal
+;; (`:error`).  `finished` transitions to `:closed` only when no replacement
+;; stream is active (`_hyperActive` reaches 0) and the state is not `:error`.
 (def ^:private fetch-type->token
   {"datastar-hyper-connected" "open"
    "error"                    "reconnecting"
@@ -641,23 +656,28 @@
   "The Datastar `data-on:datastar-fetch` expression that maps the SSE
    connection's fetch lifecycle to the connection signals.  Filtered to the
    element that initiated the SSE `@get` (`evt.detail.el === el`) so action
-   POSTs do not perturb it.  `el._hyperRetries` counts the `retrying` events
-   since the server last accepted the stream, or it was last opened."
+   POSTs do not perturb it.  `el._hyperActive` refcounts overlapping SSE
+   requests so a replacement stream's `started` suppresses the superseded
+   stream's `finished`."
   []
   (let [set-token (fn [token]
                     (format "$_hyperConnection = '%s', $_hyperConnected = %s"
                             token (if (= token "open") "true" "false")))
         branches  (concat
-                    ["evt.detail.type === 'started' ? (el._hyperRetries = 0)"
+                    ["evt.detail.type === 'started' ? (el._hyperActive = (el._hyperActive || 0) + 1, $_hyperConnectionRetries = 0)"
                      (str "evt.detail.type === 'retrying' ? "
-                          "((el._hyperRetries = (el._hyperRetries || 0) + 1) > 1 && ("
+                          "(($_hyperConnectionRetries = $_hyperConnectionRetries + 1) > 1 && ("
                           (set-token "reconnecting") "))")]
                     (map (fn [[event-type token]]
                            (format "evt.detail.type === '%s' ? (%s%s)"
                                    event-type
-                                   (if (= token "open") "el._hyperRetries = 0, " "")
+                                   (if (= token "open") "$_hyperConnectionRetries = 0, " "")
                                    (set-token token)))
-                         fetch-type->token))]
+                         fetch-type->token)
+                    [(str "evt.detail.type === 'finished' ? "
+                          "((el._hyperActive = Math.max(0, (el._hyperActive || 1) - 1)) === 0 && "
+                          "$_hyperConnection !== 'error' && ("
+                          (set-token "closed") "))")])]
     (str "evt.detail.el === el && (" (str/join " : " branches) " : null)")))
 
 (defn connection-attrs
@@ -666,13 +686,17 @@
    lifecycle to keep them current.  Returns a map merged into the body attrs
    by the page scaffolding."
   []
-  (let [conn-html (.-html-name ^LocalSignal connection*)
-        cd-html   (.-html-name ^LocalSignal connected?*)]
+  (let [conn-html    (.-html-name ^LocalSignal connection*)
+        cd-html      (.-html-name ^LocalSignal connected?*)
+        retries-html (.-html-name ^LocalSignal connection-retries*)]
     {(keyword (str "data-signals:" conn-html "__ifmissing"))
      (clj->js-literal (name (.-default-val ^LocalSignal connection*)))
 
      (keyword (str "data-signals:" cd-html "__ifmissing"))
      (clj->js-literal (.-default-val ^LocalSignal connected?*))
+
+     (keyword (str "data-signals:" retries-html "__ifmissing"))
+     (clj->js-literal (.-default-val ^LocalSignal connection-retries*))
 
      (keyword "data-on:datastar-fetch")
      (connection-tracking-js)}))

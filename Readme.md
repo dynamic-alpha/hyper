@@ -2611,24 +2611,23 @@ tab is hidden and reopening it when visible — pass `:open-when-hidden? false`:
 ```
 
 When the stream ends or a try to open it fails, as when the server restarts,
-Datastar retries it a second later, every second, for as long as the server
-stays down. `:sse-retry` takes Datastar's retry options as Clojure data, merged
-over these defaults:
+Datastar retries it starting 1 second later with exponential backoff (2× up to
+30 seconds), for as long as the server stays down. `:sse-retry` takes
+Datastar's retry options as Clojure data, merged over these defaults:
 
 ```clojure
 (def handler
   (h/create-handler
     #'routes
-    ;; the defaults
+    ;; the defaults (Datastar supplies retryInterval 1000, retryScaler 2, retryMaxWait 30000)
     :sse-retry {:retry           :always   ;; also when the server ends the stream
-                :retry-scaler    1         ;; every :retry-interval (1000ms)
                 :retry-max-count ##Inf}))
 ```
 
 `:retry` is `:auto`, `:error`, `:always` or `:never`; `:retry-interval`,
-`:retry-max-wait` and `:retry-max-count` are also passed on. A key set to nil
-uses Datastar's own default, as `{:retry-scaler nil}` for its exponential
-backoff.
+`:retry-scaler`, `:retry-max-wait` and `:retry-max-count` are also passed on
+(e.g. `{:retry-scaler 1}` for a constant interval). A key set to nil uses
+Datastar's own default.
 
 Hyper's built-in `/hyper/events` endpoint automatically sends SSE-friendly
 headers, including `Cache-Control: no-cache, no-transform` and
@@ -2734,11 +2733,16 @@ While the grace window keeps reconnection *invisible* most of the time, sometime
 you want to *show* connection state — a "Reconnecting…" banner, a dimmed UI, a
 "connection lost" message. Hyper exposes two built-in signals for this:
 
-- **`h/connected?*`** — a boolean: `true` while the SSE connection is healthy,
-  `false` while disconnected or reconnecting. Covers the common case.
+- **`h/connected?*`** — a boolean: `true` while the SSE connection is healthy
+  (or connecting on initial paint), `false` while reconnecting, closed, or in
+  error. Covers the common case.
 - **`h/connection*`** — a keyword token for richer UX, one of
   `h/connection-states`: `:connecting`, `:open`, `:reconnecting`, `:error`,
   `:closed`.
+- **`h/connection-retries*`** — an integer count of reconnect attempts since
+  the stream was last opened (`0` while healthy). Useful if you want progress
+  copy or to react on the very first retry before `connection*` transitions to
+  `:reconnecting`.
 
 Both are **client-only signals** maintained entirely in the browser from
 Datastar's connection lifecycle — the server can't report on a connection that's
@@ -2818,10 +2822,11 @@ event, typically a "Retry" button shown alongside the `:error` state:
  [:button {:data-on:click (h/reconnect)} "Retry"]]
 ```
 
-`h/reconnect` returns the Datastar `@get` expression that re-opens this tab's
-SSE connection (reusing the exact endpoint, `:base-path`, and `:open-when-hidden?`
-the page booted with, so the two can't drift). It must be called in render
-context.
+`h/reconnect` returns a client expression (`window.hyper.reconnect(0)`) that
+immediately re-runs `<body>`'s `data-init` (reusing the exact endpoint,
+`:base-path`, `:open-when-hidden?`, and `:sse-retry` the page booted with,
+while keeping `connection*` and `connected?*` in sync). It must be called in
+render context.
 
 It performs a **soft** reconnect: because the tab-id is unchanged, it
 re-attaches to the still-living tab within the

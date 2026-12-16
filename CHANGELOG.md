@@ -59,10 +59,15 @@
 
 - Reconnecting - `:sse-retry` sets how the event stream is retried, with
   Datastar's retry options as Clojure data, merged over the defaults
-  `{:retry :always :retry-scaler 1 :retry-max-count ##Inf}`:
+  `{:retry :always :retry-max-count ##Inf}` (using Datastar's exponential
+  backoff of 1s, 2× scaler, 30s cap):
   `(h/create-handler routes :sse-retry {:retry-interval 2000})`. A key set to
-  nil uses Datastar's own default, as `{:retry-scaler nil}` for its
-  exponential backoff.
+  nil uses Datastar's own default. Invalid options throw at handler creation.
+
+- `h/connection-retries*` - Client-only integer signal counting SSE reconnect
+  attempts since the stream was last opened (`0` while healthy), for progress
+  UI or reacting on the first retry before `connection*` flips to
+  `:reconnecting`.
 
 ### Performance
 
@@ -173,20 +178,23 @@
 
 - Server restarts - A page whose event stream ends, as when its server stops
   or restarts or a proxy closes the stream, reconnects on its own a second
-  later, trying again every second while the server stays down, and never
-  gives up. When the server no longer has its tab, the page reloads into a
-  new one. Before, such a page stayed disconnected and its clicks did nothing
-  until it was reloaded by hand, and Datastar gave up retrying a server that
-  was down for longer than a few minutes.
+  later with exponential backoff (up to 30s), and never gives up. When the
+  server no longer has its tab, the page reloads into a new one. Before, such
+  a page stayed disconnected and its clicks did nothing until it was reloaded
+  by hand, and Datastar gave up retrying a server that was down for longer
+  than a few minutes.
 
 - `connection*` - It is `:open` once the server accepted the stream, sending
-  its first event, and stays `:open` when the stream ends cleanly; it turns
-  `:reconnecting` only once a reconnect fails. Before, it was `:open` as soon
-  as a request started, so a page reconnecting to a server that was down
-  showed the connection open, and it stayed `:reconnecting` after Datastar
-  reconnected on its own.
+  its first event, stays `:open` across a clean reconnect, turns
+  `:reconnecting` once a reconnect fails, and transitions to `:closed` when a
+  stream ends without retrying (such as under `:sse-retry {:retry :never}`).
+  `h/reconnect` now re-runs `<body>`'s `data-init` immediately so manual
+  reconnects keep `connection*` in sync. Before, `connection*` was `:open` as
+  soon as a request started, stayed `:reconnecting` after Datastar reconnected
+  on its own, and never reached `:closed`.
   The stream's first event is named `datastar-hyper-connected` instead of
-  `connected`, so that Datastar passes it on to the page.
+  `connected`, so that Datastar (and the WebKit SSE shim) passes it on to the
+  page.
 
 ## 0.4.0 — 2026-11-16
 
