@@ -53,6 +53,22 @@
     (name path)
     (str/join "." (map name path))))
 
+(defn canonical-signal-path
+  "`path` (a keyword or keyword vector) with each key as Datastar reports it
+   back: through one kebab→camelCase→kebab round trip, the way `parse-signals`
+   reads a request's signals.  `:r0` comes back as `:r-0`, so a signal at
+   `[:rows :r0]` is stored and declared at `[:rows :r-0]`, where the value
+   the client sends for it lands, instead of under a second key that
+   serializes to the same name."
+  [path]
+  (let [canonical (fn [k]
+                    (keyword
+                      (-memoized->kebab-case-string
+                        (-memoized->camelCaseString (name k)))))]
+    (if (keyword? path)
+      (canonical path)
+      (mapv canonical path))))
+
 (defn- signal-store-path
   "Normalize a signal path (keyword or keyword vector) to a vector
    of keywords for storage and lookup."
@@ -335,7 +351,8 @@
   "Create a Signal for the given path and register it in tab state and
    the render-time declaration accumulator."
   [app-state* tab-id path default-val]
-  (let [js-name (signal-js-name path)
+  (let [path    (canonical-signal-path path)
+        js-name (signal-js-name path)
         html-nm (signal-html-name path)
         st-path (signal-store-path path)
         signal  (->Signal js-name html-nm st-path app-state* tab-id default-val)]

@@ -228,6 +228,29 @@
 ;; Signal declaration accumulator
 ;; ---------------------------------------------------------------------------
 
+(deftest canonical-signal-path-test
+  (testing "a key comes back as Datastar reports it"
+    (is (= :user-name (signal/canonical-signal-path :user-name)))
+    (is (= :r-0 (signal/canonical-signal-path :r0)))
+    (is (= [:rows :r-0 :vin] (signal/canonical-signal-path [:rows :r0 :vin])))
+    (is (= [:user-name] (signal/canonical-signal-path [:userName])))))
+
+(deftest signal-path-round-trip-test
+  (testing "a signal whose key the client reports back differently reads and stores what the client sent"
+    (let [app-state* (atom (state/init-state))
+          tab-id     "tab_rt"]
+      (state/get-or-create-tab! app-state* "ses_1" tab-id)
+      (binding [context/*request*          {:hyper/session-id "ses_1"
+                                            :hyper/tab-id     tab-id
+                                            :hyper/app-state  app-state*}
+                context/*declared-signals* (atom [])]
+        (let [sig (h/signal [:rows :r0 :vin] "")]
+          (is (= "rows.r0.vin" (str sig)) "the client's name is unchanged")
+          (is (= {:rows {:r-0 {:vin ""}}} (get-in @app-state* [:tabs tab-id :signals])))
+          (is (= [:rows :r-0 :vin] (:path (first @context/*declared-signals*))))
+          (binding [context/*signals* (signal/parse-signals "{\"rows\":{\"r0\":{\"vin\":\"DUCT1234567890123\"}}}")]
+            (is (= "DUCT1234567890123" @sig))))))))
+
 (deftest declared-signals-accumulation-test
   (testing "signal adds declaration to *declared-signals* during render"
     (let [app-state* (atom (state/init-state))

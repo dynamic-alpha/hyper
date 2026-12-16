@@ -201,6 +201,20 @@
      [:span {:id "rn-dump"} @n*]
      [:span {:id "rids-dump" :data-text "JSON.stringify($ids)"}]]))
 
+(defn- signal-rows-get
+  "Rows added by an action, each with an input bound to a signal keyed by the
+   row, named `:r0`, `:r1`: keys Datastar reports back as `r-0`, `r-1`."
+  [_]
+  (let [rows* (h/tab-cursor :rows [])]
+    [:main
+     [:button {:id            "add-row"
+               :data-on:click (h/action (swap! rows* #(conj % (keyword (str "r" (count %))))))}
+      "add"]
+     (for [row @rows*]
+       [:input {:id        (str "row-" (name row))
+                :type      "text"
+                :data-bind (h/signal [:rows row :vin] "")}])]))
+
 ;; Shared atom for testing reactive components — mutated from test code
 ;; to verify partial re-renders via SSE.
 (def ^:private reactive-clock* (atom "00:00"))
@@ -428,6 +442,7 @@
    ["/select-multi"  {:name :select-multi :title "Select Multiple" :get #'select-multi-get}]
    ["/cb-prechecked" {:name :cb-prechecked :title "Prechecked Array" :get #'cb-prechecked-get}]
    ["/cb-rerender"   {:name :cb-rerender :title "Rerender Array" :get #'cb-rerender-get}]
+   ["/signal-rows"   {:name :signal-rows :title "Signal Rows" :get #'signal-rows-get}]
    ["/watch-bootstrap"
     {:name  :watch-bootstrap
      :title "Watch Bootstrap"
@@ -1386,6 +1401,25 @@
           (is (str/includes? (str (w/text-content "#rids-dump")) "\"a\"")
               (str "array was clobbered by the re-render; saw "
                    (pr-str (w/text-content "#rids-dump")))))
+        (finally
+          (close-browser! browser-info))))))
+
+(deftest ^:e2e signal-keyed-by-row-keeps-what-was-typed-test
+  (testing "what's typed into a row's signal stays as rows are added, though the client reports `r0` back as `r-0`"
+    (let [browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str base-url "/signal-rows"))
+          (wait-for-sse)
+          (w/click "#add-row")
+          (is (wait-for-pred #(w/visible? "#row-r0") :timeout 5000))
+          (w/fill "#row-r0" "DUCT1234567890123")
+          (w/click "#add-row")
+          (is (wait-for-pred #(w/visible? "#row-r1") :timeout 5000))
+          (Thread/sleep 300)
+          (is (= "DUCT1234567890123" (w/eval-js "document.querySelector('#row-r0').value"))))
         (finally
           (close-browser! browser-info))))))
 
