@@ -36,7 +36,10 @@
   cheshire/cheshire                   {:mvn/version "6.1.0"}
 
   ;; Client-side component compilation (CLJS-dialect -> JS)
-  io.github.squint-cljs/squint        {:mvn/version "0.16.218"}
+  io.github.squint-cljs/squint        {:mvn/version "0.16.219"}
+
+  ;; Free symbols of action bodies nested in expr
+  riddley/riddley                     {:mvn/version "0.2.2"}
 
   ;; Logging
   com.taoensso/telemere               {:mvn/version "1.2.1"}}

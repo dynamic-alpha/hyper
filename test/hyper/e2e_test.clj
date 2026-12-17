@@ -365,6 +365,18 @@
      [:span#when-let {:data-text (h/expr (when-let [x (or @a* @b*)] x))}]
      [:span#re-find {:data-text (h/expr (let [s (or @a* "xa;by")] (re-find #"a;b" s)))}]]))
 
+(defn- expr-locals-get [_]
+  (let [scope "page"
+        sent* (h/tab-cursor :sent "none")]
+    [:div
+     [:h1 "Test Expr Locals"]
+     [:input#query {:type "text"
+                    :data-on:keydown
+                    (h/expr (let [q evt.target.value]
+                              (when (= evt.key "Enter")
+                                (h/action (reset! sent* (str scope ":" q))))))}]
+     [:span#sent @sent*]]))
+
 (defn- action-retry-get [_]
   (let [clicks* (h/tab-cursor :clicks [])]
     [:div
@@ -506,6 +518,10 @@
     {:name  :expr-nested
      :title "Expr Nested"
      :get   #'expr-nested-get}]
+   ["/expr-locals"
+    {:name  :expr-locals
+     :title "Expr Locals"
+     :get   #'expr-locals-get}]
    ["/action-retry"
     {:name  :action-retry
      :title "Action Retry"
@@ -1763,6 +1779,22 @@
           (w/click "#row-alice")
           (w/click "#delete-btn")
           (is (wait-for-text "#deleted" "alice"))))
+      (finally
+        (close-browser! browser-info)))))
+
+(deftest ^:e2e expr-locals-test
+  (let [browser-info (launch-browser)
+        ctx          (new-context browser-info)
+        page         (new-page ctx)]
+    (try
+      (w/with-page page
+        (w/navigate (str base-url "/expr-locals"))
+        (wait-for-sse)
+
+        (testing "Enter sends the typed browser local to the action"
+          (w/fill "#query" "hello")
+          (w/keyboard-press "Enter")
+          (is (wait-for-text "#sent" "page:hello"))))
       (finally
         (close-browser! browser-info)))))
 

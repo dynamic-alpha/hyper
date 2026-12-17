@@ -6,6 +6,7 @@
             [hyper.core :as hy]
             [hyper.datastar :as datastar]
             [hyper.effects :as effects]
+            [hyper.expr]
             [hyper.render :as render]
             [hyper.render.error :as render.error]
             [hyper.server :as server]
@@ -366,6 +367,168 @@
           (is (= 1 @cursor))
           (swap! cursor + 10)
           (is (= 11 @cursor)))))))
+
+(defn- run-action! [action-expr params]
+  (let [action-id (second (re-find #"@hyperAction\('([^']+)'" (str action-expr)))]
+    ((get-in @context/*rendered-actions* [action-id :fn]) params)
+    action-id))
+
+(deftest test-expr-action-with-browser-locals
+  (let [app-state* (atom (state/init-state))
+        session-id "test-session-locals"
+        tab-id     "test_tab_locals"
+        hit        #(get-in @app-state* [:tabs tab-id :data :hit])]
+    (state/get-or-create-tab! app-state* session-id tab-id)
+    (binding [context/*request*          {:hyper/session-id session-id
+                                          :hyper/tab-id     tab-id
+                                          :hyper/app-state  app-state*}
+              context/*rendered-actions* (atom {})]
+      (let [scope "S"]
+        (testing "a browser local used in the action body is sent with the action"
+          (let [e (str (hy/expr (let [q (.. evt -target -value)]
+                                  (when (= evt.key "Enter")
+                                    (hy/action (reset! (hy/tab-cursor :hit) [scope q $key]))))))]
+            (is (.contains e "hyperLocals:__hyper_locals}))(({\"q\": q_"))
+            (is (.contains e "key:evt.key"))
+            (run-action! e {:hyperLocals {:q "typed"} :key "Enter"})
+            (is (= ["S" "typed" "Enter"] (hit)))))
+        (testing "an action without browser locals renders a plain @hyperAction call"
+          (let [e (str (hy/expr (when (= evt.key "Enter")
+                                  (hy/action (reset! (hy/tab-cursor :hit) scope)))))]
+            (is (not (.contains e "hyperLocals")))
+            (is (re-find #"\? \(@hyperAction\('[^']+'\)\)" e))))
+        (testing "destructuring and when-let bindings are browser locals"
+          (let [e (str (hy/expr (let [{:keys [a]} evt.detail]
+                                  (when-let [b a]
+                                    (hy/action (reset! (hy/tab-cursor :hit) [a b]))))))]
+            (is (.contains e "\"a\": a_"))
+            (is (.contains e "\"b\": b_"))
+            (run-action! e {:hyperLocals {:a 1 :b 2}})
+            (is (= [1 2] (hit)))))
+        (testing "a browser local shadowed by a server let is not sent"
+          (let [e (str (hy/expr #_{:clj-kondo/ignore [:unused-binding]}
+                         (let [w js/window]
+                           (hy/action (let [w 3] (reset! (hy/tab-cursor :hit) w))))))]
+            (is (not (.contains e "hyperLocals")))
+            (run-action! e {})
+            (is (= 3 (hit)))))
+        (testing "a quoted browser local name is not sent"
+          (let [e (str (hy/expr #_{:clj-kondo/ignore [:unused-binding]}
+                         (let [q evt.detail]
+                           (hy/action (reset! (hy/tab-cursor :hit) 'q)))))]
+            (is (not (.contains e "hyperLocals")))
+            (run-action! e {})
+            (is (= 'q (hit)))))
+        (testing "action options apply to an action with browser locals"
+          (let [e  (str (hy/expr (let [q evt.detail]
+                                   (hy/action {:as "named"} (reset! (hy/tab-cursor :hit) q)))))
+                id (run-action! e {:hyperLocals {:q 4}})]
+            (is (= "named" (get-in @context/*rendered-actions* [id :as])))
+            (is (= 4 (hit)))))
+        (testing "each nested action sends the browser locals its own body uses"
+          (let [e   (str (hy/expr (let [q evt.target.value
+                                        n (count q)]
+                                    (if (= evt.key "Enter")
+                                      (hy/action (reset! (hy/tab-cursor :hit) [q]))
+                                      (hy/action (reset! (hy/tab-cursor :hit) [q n]))))))
+                ids (mapv second (re-seq #"@hyperAction\('([^']+)'" e))
+                run (fn [id params]
+                      ((get-in @context/*rendered-actions* [id :fn]) params)
+                      (hit))]
+            (is (= 2 (count ids)))
+            (is (.contains e "(({\"q\": q_1}))"))
+            (is (.contains e "(({\"n\": n_2, \"q\": q_1}))"))
+            (is (= ["a"] (run (first ids) {:hyperLocals {:q "a"}})))
+            (is (= ["b" 1] (run (second ids) {:hyperLocals {:q "b" :n 1}})))))
+        (testing "a render local in action options is not sent"
+          (let [e  (str (hy/expr (let [q evt.detail]
+                                   (hy/action {:as scope} (reset! (hy/tab-cursor :hit) q)))))
+                id (run-action! e {:hyperLocals {:q 5}})]
+            (is (.contains e "({\"q\": q_"))
+            (is (not (.contains e "\"scope\"")))
+            (is (= "S" (get-in @context/*rendered-actions* [id :as])))
+            (is (= 5 (hit)))))
+        (testing "a browser local in action options throws"
+          (is (= "Browser local k cannot be used in action options."
+                 (try (eval '(hyper.core/expr (let [k evt.detail] (hyper.core/action {:key k} nil))))
+                      nil
+                      (catch Exception e (ex-message (ex-cause e)))))))
+        (testing "a browser local shadows a render local of the same name"
+          (let [e (str (hy/expr (let [scope evt.detail]
+                                  (when scope
+                                    (hy/action (reset! (hy/tab-cursor :hit) scope))))))]
+            (is (.contains e "const scope_"))
+            (is (not (.contains e "'S'")))
+            (run-action! e {:hyperLocals {:scope "browser"}})
+            (is (= "browser" (hit)))))))))
+
+(deftest test-expr-render-local-shadowing
+  (let [col "price"]
+    (testing "a let binding shadows a render local"
+      (is (= "(() => { const col_1 = evt.target.dataset.col; return alert(col_1);  })()"
+             (str (hy/expr (let [col evt.target.dataset.col] (alert col)))))))
+    (testing "a render local outside the shadowing let is spliced"
+      (is (= "(() => { alert('price'); const col_1 = 1; return alert(col_1);  })()"
+             (str (hy/expr (alert col) (let [col 1] (alert col)))))))
+    (testing "a let init form splices the render local"
+      (is (= "(() => { const x_1 = 'price'; return alert(x_1);  })()"
+             (str (hy/expr (let [x col] (alert x)))))))
+    (testing "a fn parameter shadows a render local"
+      (is (= "(function (col) { return alert(col);  })(1)"
+             (str (hy/expr ((fn [col] (alert col)) 1))))))
+    (testing "a destructured name shadows a render local"
+      (let [e (str (hy/expr (when-let [{:keys [col]} evt.detail] (alert col))))]
+        (is (not (.contains e "'price'")))
+        (is (re-find #"const col_\d+ = " e)))))
+  (let [m {:a "server"}]
+    (testing "a keyword call on a render local is spliced"
+      (is (= "alert('server')" (str (hy/expr (alert (:a m)))))))
+    (testing "a keyword call on a browser local compiles to client code"
+      (is (= "(() => { const m_1 = evt.detail; return alert(hyper_sc.get(m_1, \"a\"));  })()"
+             (str (hy/expr (let [m evt.detail] (alert (:a m))))))))
+    (testing "a deref of a render local is spliced"
+      (is (= "alert({a: 'server'})" (str (hy/expr (alert @m))))))
+    (testing "a deref of a browser local compiles to client code"
+      (is (= "(() => { const m_1 = evt.detail; return alert(hyper_sc.deref(m_1));  })()"
+             (str (hy/expr (let [m evt.detail] (alert @m))))))))
+  #_{:clj-kondo/ignore [:unused-binding]}
+  (let [f inc]
+    (testing "a browser local fn shadows a render local as call head"
+      (is (= "(() => { const f_1 = (function (x) { return x;  }); return f_1(1);  })()"
+             (str (hy/expr (let [f (fn [x] x)] (f 1))))))))
+  (testing "a render local as call head throws and suggests js/f"
+    (is (= "Render local f cannot be called in an expression. Rename the local, or call js/f."
+           (try (eval '(let [f inc] (hyper.expr/->expr (f 1))))
+                nil
+                (catch Exception e (ex-message (ex-cause e)))))))
+  (testing "a render local named name as call head suggests clojure.core/name"
+    (is (= "Render local name cannot be called in an expression. Rename the local, or call clojure.core/name."
+           (try (eval '(let [name "n"] (hyper.expr/->expr (name evt.x))))
+                nil
+                (catch Exception e (ex-message (ex-cause e))))))))
+
+(def expansions (atom 0))
+
+(defmacro count-expansion [x]
+  (swap! expansions inc)
+  x)
+
+(deftest test-expr-action-expansions
+  (testing "an action without browser locals in expr expands once"
+    (reset! expansions 0)
+    (binding [*ns* (the-ns 'hyper.core-test)]
+      (eval '(fn [] (hy/expr (when evt.x (hy/action (count-expansion 1)))))))
+    (is (= 1 @expansions))))
+
+(deftest test-free-symbols-ignore-outer-locals
+  (is (= '[f x]
+         (with-bindings {clojure.lang.Compiler/LOCAL_ENV {'x nil}}
+           (#'hyper.expr/free-symbols '[(f x)])))))
+
+(deftest test-expr-action-locals-with-multipart
+  (is (= "Multipart upload params ($form/$files) cannot use browser locals."
+         (ex-message (ex-cause (try (macroexpand '(hyper.core/action {:hyper.core/locals [q]} (prn $form q)))
+                                    (catch Exception e e)))))))
 
 (deftest test-action-with-client-params
   (testing "$value client param generates an @hyperAction expression with client params"

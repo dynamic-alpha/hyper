@@ -827,6 +827,20 @@ condition holds:
 This is the idiomatic way to guard an action — see
 [Client-side guards](#client-side-guards).
 
+### Browser locals in actions
+
+To send values from the browser to the server in an action, you can bind
+those values as locals in `h/expr`.
+
+```clojure
+[:div {:data-on:click (h/expr (let [col (some-> (.closest evt.target "[data-col]") .-dataset .-col)]
+                                (when col
+                                  (h/action (open-column! col)))))}]
+```
+
+Code in `h/expr` runs in the browser. The body of a nested `h/action` runs on
+the server. Browser locals used in that body are sent as JSON.
+
 ### Client params in expressions
 
 `expr` understands the same **client-param** vocabulary as `action` — the

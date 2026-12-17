@@ -782,7 +782,7 @@
                    (assoc m sym (client-params/definition sym)))
                  {}))))
 
-(defmacro ^{:hyper/datastar-expr true} action
+(defmacro ^{:hyper/datastar-expr true :hyper/browser-locals true} action
   "Create a server action expression for use in Datastar event attributes.
    Returns a Datastar expression that can be bound to any event.
 
@@ -842,8 +842,8 @@
      the hyper.client-params/client-param multi-method."
   [& args]
   (let [[maybe-opts & body] args
-        opts-map?           (and (map? maybe-opts)
-                                 (some #{:when :as :upload :key} (keys maybe-opts)))
+        opts-map?           (actions/options? maybe-opts)
+        locals              (when opts-map? (::locals maybe-opts))
         [js as-name upload-ref-form key-form body]
         (if opts-map?
           (let [guard (:when maybe-opts)
@@ -870,6 +870,9 @@
         _                   (when (and (seq multipart-syms) (seq other-syms))
                               (throw (ex-info "Multipart upload params ($form/$files) cannot be combined with other client params."
                                               {:multipart (vec multipart-syms) :others (vec other-syms)})))
+        _                   (when (and (seq locals) (seq multipart-syms))
+                              (throw (ex-info "Multipart upload params ($form/$files) cannot use browser locals."
+                                              {:multipart (vec multipart-syms) :locals locals})))
         _                   (when (and upload-ref-form (empty? multipart-syms))
                               (throw (ex-info "action :upload requires a $form or $files param in the body."
                                               {:upload upload-ref-form})))
@@ -883,7 +886,9 @@
                                       (let [~@(mapcat (fn [sym]
                                                         (let [k (keyword (:key (client-params/client-param sym)))]
                                                           [sym (list `get cp-sym k)]))
-                                                      param-syms)]
+                                                      param-syms)
+                                            ~@(when (seq locals)
+                                                [{:keys (vec locals)} `(get ~cp-sym ~(keyword (:key actions/locals-param)))])]
                                         (binding [context/*request* (assoc (context/context-request app-state*# tab-id# session-id#)
                                                                            :hyper/router router#)]
                                           ~@body)))
@@ -899,7 +904,12 @@
            _#                       (actions/register-action! app-state*# session-id# tab-id# action-fn# action-id# opts#)
            action-data#             (actions/action-entry session-id# tab-id# action-fn# opts#)
            base-path#               (get @app-state*# :base-path "")]
-       (uploads/build-expr action-id# '~used-params (actions/sanitize-guard ~js) base-path# upload-ref# action-data#))))
+       (cond-> (uploads/build-expr action-id#
+                                   ~(if (seq locals)
+                                      `(assoc '~used-params '~'hyperLocals actions/locals-param)
+                                      `'~used-params)
+                                   (actions/sanitize-guard ~js) base-path# upload-ref# action-data#)
+         ~(boolean (seq locals)) actions/locals-fn))))
 
 ;; ---------------------------------------------------------------------------
 ;; Client-side expressions and components (re-exports)
@@ -928,6 +938,13 @@
 
      [:input {:data-on:keydown
               (expr (when (= evt.key \"Enter\") (action (search! @query*))))}]
+
+   A browser local that a nested action uses is sent with the action and bound
+   in its body:
+
+     [:input {:data-on:keydown
+              (expr (let [q evt.target.value]
+                      (when (= evt.key \"Enter\") (action (search! q)))))}]
 
    Locals splice automatically; evt/el/$signals/JS interop pass through
    to the client."
