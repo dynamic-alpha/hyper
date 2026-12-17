@@ -110,6 +110,14 @@
       (is (= "($_n = ($_n + 1))" (str (->expr (swap! n* inc)))))
       (is (= "($_n = ($_n + 5))" (str (->expr (swap! n* + 5)))))))
 
+  (testing "reset! and swap! on a browser local shadowing a signal compile to client code"
+    #_{:clj-kondo/ignore [:unused-binding]}
+    (let [n* (local-sig "n" 0)]
+      (is (= "(() => { const n_STAR__1 = hyper_sc.atom(0); return hyper_sc.reset_BANG_(n_STAR__1, 1);  })()"
+             (str (->expr (let [n* (atom 0)] (reset! n* 1))))))
+      (is (= "(() => { const n_STAR__1 = hyper_sc.atom(0); return hyper_sc.swap_BANG_(n_STAR__1, hyper_sc._PLUS_, 2);  })()"
+             (str (->expr (let [n* (atom 0)] (swap! n* + 2))))))))
+
   (testing "reset! from a client-side value"
     (let [query* (sig "searchQuery")]
       (is (= "($searchQuery = evt.target.value)"
@@ -293,3 +301,11 @@
         (is (str/includes? (str (eval `(->expr (.-meta ~'$test-mods)))) (str js ".meta"))))
       (finally
         (remove-method hyper.client-params/client-param '$test-mods)))))
+
+(defmacro ^{:hyper/datastar-expr true} fixed-expr [& _]
+  `(datastar/raw-expr "@fixed()"))
+
+(deftest test-datastar-expr-without-browser-locals
+  (testing "a :hyper/datastar-expr form without :hyper/browser-locals gets no browser locals"
+    (is (= "(() => { const q_1 = evt.detail; return @fixed();  })()"
+           (str (->expr (let [q evt.detail] (fixed-expr q))))))))

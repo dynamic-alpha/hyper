@@ -25,8 +25,20 @@
   away, instead of when the page does.
 - An `h/reactive` region with a `:key` whose root element has an `:id` keeps
   that id. Before, an id derived from the key replaced it.
+- A binding in `h/expr` shadows a render local of the same name, also in
+  `@x`, `(:kw x)`, `reset!` and `swap!`. Before, the render value was used,
+  or the JS was invalid.
+- Calling a render local in `h/expr`, as in `(name x)` with a local `name`
+  around the `expr`, throws at compile time. Before, it called the client
+  function `name`. Rename the local, or call `clojure.core/name` or
+  `js/name`.
 
 ### Features
+
+- Browser locals in actions - An `h/action` nested in `h/expr` sends the
+  browser locals its body uses and binds them on the server:
+  `(h/expr (let [q evt.target.value] (h/action (search! q))))`. A browser
+  local in the action's options throws.
 
 - Views - A fn heading a hiccup vector, as in `[order-row {:key id :order
   order}]`, is a view: an instance with the page's form-1 / form-2 / form-3

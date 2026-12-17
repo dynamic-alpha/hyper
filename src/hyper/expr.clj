@@ -50,9 +50,12 @@
    remain the escape hatch everywhere expressions are accepted."
   (:require [clojure.string :as str]
             [clojure.walk :as walk]
+            [hyper.actions :as actions]
             [hyper.client-params :as client-params]
             [hyper.datastar :as datastar]
             [hyper.signal :as signal]
+            [riddley.compiler :as rc]
+            [riddley.walk :as rw]
             [squint.compiler :as squint]))
 
 ;; ---------------------------------------------------------------------------
@@ -66,8 +69,92 @@
    (let [js (str/join (repeat (count x) "~{}"))]
      (concat (list 'js* js) x))))
 
+(def ^:private ^:dynamic *action-locals*
+  "An atom of placeholder name to {:body action-body}, bound while compiling.
+   Expanding the marker of the action adds :locals, the browser locals it
+   uses."
+  nil)
+
+(defn- free-symbols
+  "Returns the simple symbols that occur free in forms after macroexpansion,
+   sorted by name.
+   A symbol bound inside forms is not free."
+  [forms]
+  (let [found (volatile! #{})]
+    (with-bindings {clojure.lang.Compiler/LOCAL_ENV {}}
+      (rw/walk-exprs simple-symbol?
+                     (fn [sym]
+                       (when-not (contains? (rc/locals) sym)
+                         (vswap! found conj sym))
+                       sym)
+                     (cons 'do forms)))
+    (vec (sort-by str @found))))
+
+(def ^:private ^:dynamic *render-placeholders*
+  "The set of placeholder symbols of render locals, bound while compiling."
+  #{})
+
+(defn- browser-local?
+  "Returns true if sym is bound in locals by the expression itself, not as a
+   render local."
+  [locals sym]
+  (when-let [ident (get locals sym)]
+    (not (contains? *render-placeholders* ident))))
+
+(defn- action-locals
+  "Expands the marker for a nested action.
+   ph is the action's placeholder, syms the symbols in its body and opt-syms
+   the symbols in its options.
+   Returns (ph {:sym sym}) for the syms that are browser locals and occur free
+   in the action, or ph if there are none.
+   The action is macroexpanded only if one of syms is a browser local.
+   Throws if one of opt-syms is a browser local."
+  [_ env ph syms opt-syms]
+  (let [locals     (:locals env)
+        _          (when-let [sym (first (filter #(browser-local? locals %) opt-syms))]
+                     (throw (ex-info (str "Browser local " sym " cannot be used in action options.")
+                                     {:local sym})))
+        candidates (filterv #(browser-local? locals %) (distinct syms))
+        body       (when *action-locals*
+                     (get-in @*action-locals* [(name ph) :body]))
+        used       (if (and (seq candidates) body)
+                     (filterv (set candidates) (free-symbols body))
+                     candidates)]
+    (when *action-locals*
+      (swap! *action-locals* assoc-in [(name ph) :locals] used))
+    (if (seq used)
+      (list ph (into {} (map (fn [sym] [(keyword sym) sym])) used))
+      ph)))
+
+(defn- splice-marker
+  "Expands the marker for a form that uses render values.
+   Returns client-form if one of syms is a browser local, or server-form
+   otherwise."
+  [_ env server-form syms client-form]
+  (if (some #(browser-local? (:locals env) %) syms)
+    client-form
+    server-form))
+
+(defn- call-marker
+  "Expands the marker for a call with a render local as head.
+   Returns the call if f is a browser local.
+   Throws if f is a render local.
+   The message names clojure.core/f if that var exists, or js/f otherwise."
+  [_ env f & args]
+  (if (browser-local? (:locals env) f)
+    (cons f args)
+    (let [client-f (if (resolve (symbol "clojure.core" (name f)))
+                     (symbol "clojure.core" (name f))
+                     (symbol "js" (name f)))]
+      (throw (ex-info (str "Render local " f " cannot be called in an expression. "
+                           "Rename the local, or call " client-f ".")
+                      {:local f})))))
+
 (def ^:private compiler-macros
-  {'expr {'raw expr-raw}})
+  {'expr {'raw           expr-raw
+          'action-locals action-locals
+          'splice        splice-marker
+          'call          call-marker}})
 
 ;; ---------------------------------------------------------------------------
 ;; Pre-processing (form level)
@@ -162,6 +249,19 @@
        (when-let [v (try (resolve sym) (catch Exception _ nil))]
          (boolean (:hyper/datastar-expr (meta v))))))
 
+(defn- form-symbols
+  "Returns the distinct simple symbols in form."
+  [form]
+  (vec (distinct (filter simple-symbol? (tree-seq coll? seq form)))))
+
+(defn- browser-locals-head?
+  "Returns true if sym resolves to a Var marked :hyper/browser-locals, a
+   macro that accepts the :hyper.core/locals option."
+  [sym]
+  (and (symbol? sym)
+       (when-let [v (try (resolve sym) (catch Exception _ nil))]
+         (boolean (:hyper/browser-locals (meta v))))))
+
 (defn- add-placeholder!
   "Register expr for runtime splicing; returns the placeholder symbol.
    mode is :value (signals -> $ref, other values -> JS literal) or
@@ -182,36 +282,69 @@
               (and (seq? node) (= 'clojure.core/unquote (first node)))
               (add-placeholder! pairs* (second node) :value)
 
-              ;; (reset! sig v) -> (set! $sig v)
+              ;; (reset! sig v) -> (set! $sig v), unless a browser local
+              ;; shadows sig
               (and (seq? node) (= 'reset! (first node)))
               (let [[_ target v] node
-                    ph           (add-placeholder! pairs* target :signal)]
-                (list 'set! ph (xf v)))
+                    ph           (add-placeholder! pairs* target :signal)
+                    v            (xf v)]
+                (list 'expr/splice
+                      (list 'set! ph v)
+                      (if (symbol? target) [target] [])
+                      (list 'reset! target v)))
 
-              ;; (swap! sig f & args) -> (set! $sig (f $sig & args))
+              ;; (swap! sig f & args) -> (set! $sig (f $sig & args)), unless
+              ;; a browser local shadows sig
               (and (seq? node) (= 'swap! (first node)))
               (let [[_ target f & args] node
-                    ph                  (add-placeholder! pairs* target :signal)]
-                (list 'set! ph (xf (list* f ph (map xf args)))))
+                    ph                  (add-placeholder! pairs* target :signal)
+                    args                (map xf args)]
+                (list 'expr/splice
+                      (list 'set! ph (xf (list* f ph args)))
+                      (if (symbol? target) [target] [])
+                      (list* 'swap! target f args)))
 
-              ;; @local or @signal-var -> $ref / literal splice
+              ;; @local or @signal-var -> $ref / literal splice, unless a
+              ;; browser local shadows the name
               (and (deref-form? node)
                    (or (clj? (second node))
                        (signal-var? (second node))))
-              (add-placeholder! pairs* (second node) :value)
+              (list 'expr/splice
+                    (add-placeholder! pairs* (second node) :value)
+                    [(second node)]
+                    node)
 
-              ;; (:kw m) — keyword calls are Clojure, not client-side
+              ;; (:kw m): keyword calls are Clojure, not client-side, unless
+              ;; a browser local shadows a name in them
               (and (seq? node) (keyword? (first node)))
-              (add-placeholder! pairs* node :value)
+              (list 'expr/splice
+                    (add-placeholder! pairs* node :value)
+                    (form-symbols (rest node))
+                    (cons (first node) (map xf (rest node))))
 
               ;; (action ...) and friends — a form producing a finished
               ;; Datastar expression.  Splice the whole form as Clojure; it
               ;; contributes its raw JS at runtime.
-              (and (seq? node) (datastar-expr-head? (first node)))
+              (and (seq? node) (datastar-expr-head? (first node))
+                   (not (browser-locals-head? (first node))))
               (add-placeholder! pairs* node :value)
+
+              ;; A form marked :hyper/browser-locals also gets a marker that
+              ;; lets Squint report which browser locals its body uses.
+              (and (seq? node) (datastar-expr-head? (first node)))
+              (let [ph          (add-placeholder! pairs* node :action)
+                    [opts body] (if (actions/options? (second node))
+                                  [(second node) (nnext node)]
+                                  [nil (rest node)])]
+                (when *action-locals*
+                  (swap! *action-locals* assoc (name ph) {:body body}))
+                (list 'expr/action-locals ph (form-symbols body) (form-symbols opts)))
 
               ;; calls: keep the head symbol (or @action head) client-side,
               ;; transform arguments
+              (and (seq? node) (clj? (first node)))
+              (list* 'expr/call (first node) (map xf (rest node)))
+
               (seq? node)
               (let [[head & args] node]
                 (if (or (symbol? head) (deref-form? head))
@@ -221,10 +354,6 @@
               (vector? node) (mapv xf node)
               (map? node)    (into {} (map (fn [[k v]] [(xf k) (xf v)])) node)
               (set? node)    (into #{} (map xf) node)
-
-              ;; bare local in value position -> splice
-              (clj? node)
-              (add-placeholder! pairs* node :value)
 
               :else node))]
     (xf form)))
@@ -247,8 +376,9 @@
   js)
 
 (defn- compile-form*
-  "Returns {:js ... :used-core-vars ...} for a single (boundary-inferred) form."
-  [form]
+  "Returns {:js ... :used-core-vars ...} for a single (boundary-inferred) form.
+   locals is a map of render local to its placeholder symbol."
+  [form locals]
   (let [processed (pre-process form)
         ;; pr-str, not str, because embedded lazy seqs from the boundary walk would
         ;; stringify as "clojure.lang.LazySeq@hash" under str.
@@ -259,7 +389,8 @@
                           :top-level     false
                           :context       :expr
                           :core-alias    "hyper_sc"
-                          :macros        compiler-macros})]
+                          :macros        compiler-macros
+                          :locals        locals})]
     {:js             (-> body
                          replace-deref
                          (restore-signal-casing processed)
@@ -272,7 +403,7 @@
   "Compile a single (boundary-inferred) form to a Datastar expression
    string.  Public for testing."
   [form]
-  (:js (compile-form* form)))
+  (:js (compile-form* form {})))
 
 ;; ---------------------------------------------------------------------------
 ;; Runtime splicing
@@ -313,6 +444,17 @@
 ;; The macro
 ;; ---------------------------------------------------------------------------
 
+(defn- action-with-locals
+  "Returns the action form with the browser locals it uses added to its
+   options, or form if locals is empty."
+  [[head & args :as form] locals]
+  (if (empty? locals)
+    form
+    (let [[opts & more] args]
+      (if (actions/options? opts)
+        (list* head (assoc opts :hyper.core/locals locals) more)
+        (list* head {:hyper.core/locals locals} args)))))
+
 (defmacro ->expr
   "Compile Clojure forms into a Datastar expression, a `hyper.datastar/RawExpr`.
 
@@ -334,10 +476,20 @@
   [& forms]
   (let [env-locals (set (keys &env))
         pairs*     (atom [])
-        compiled   (compile-form* (infer-boundary (cons 'do forms) env-locals pairs*))
+        locals*    (atom {})
+        render     (into {} (map (fn [sym] [sym (add-placeholder! pairs* sym :value)])) env-locals)
+        compiled   (binding [*action-locals*       locals*
+                             *render-placeholders* (set (vals render))]
+                     (compile-form* (infer-boundary (cons 'do forms) env-locals pairs*) render))
         template   (:js compiled)
         names      (:used-core-vars compiled)
-        pairs      @pairs*
+        pairs      (into []
+                         (comp (filter (fn [[ph]] (str/includes? template ph)))
+                               (map (fn [[ph form mode]]
+                                      (if (= :action mode)
+                                        [ph (action-with-locals form (get-in @locals* [ph :locals])) :value]
+                                        [ph form mode]))))
+                         @pairs*)
         js         (if (empty? pairs)
                      template
                      `(substitute ~template

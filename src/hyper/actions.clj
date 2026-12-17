@@ -54,6 +54,22 @@
                              (str/join ","))]
         (str js-injection "@hyperAction('" action-id "', {" obj-entries "})")))))
 
+(defn options?
+  "Returns true if x is an action options map."
+  [x]
+  (and (map? x)
+       (boolean (some #{:when :as :upload :key :hyper.core/locals} (keys x)))))
+
+(def locals-param
+  "The client param definition that carries an action's browser locals."
+  {:key "hyperLocals" :js "__hyper_locals"})
+
+(defn locals-fn
+  "Returns expr, an action expression that reads __hyper_locals, wrapped in a
+   function of __hyper_locals."
+  [expr]
+  (datastar/raw-expr (str "((__hyper_locals) => " (:js expr) ")") (:on-render expr)))
+
 (defn action-entry
   "Build the stored action-data map for an action registration."
   [session-id tab-id action-fn opts]
