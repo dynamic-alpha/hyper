@@ -532,6 +532,15 @@ Path can be a keyword or a vector of keywords for nested signals:
 (h/signal [:user :name] "")       ;; → $user.name (Datastar dot-notation nesting)
 ```
 
+Only a hyphen before a lowercase letter converts, and every other character
+stays. So `:user-id` and `:user_id` are two signals:
+
+```clojure
+(h/signal :user-id "")            ;; → $userId
+(h/signal :user_id "")            ;; → $user_id
+(h/signal [:rows :r0 :name] "")   ;; → $rows.r0.name
+```
+
 #### Dereferencing signals
 
 `@signal*` behaves differently depending on the context:

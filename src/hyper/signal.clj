@@ -13,8 +13,7 @@
 
    Local signals (prefixed with underscore in Datastar) are client-only:
    they cannot be read or written from the server."
-  (:require [camel-snake-kebab.core :as csk]
-            [cheshire.core :as json]
+  (:require [cheshire.core :as json]
             [clojure.core.memoize :as m]
             [clojure.string :as str]
             [dev.onionpancakes.chassis.core :as c]
@@ -27,10 +26,10 @@
 ;; ---------------------------------------------------------------------------
 
 (def ^:private -memoized->camelCaseString
-  (m/fifo csk/->camelCaseString {} :fifo/threshold 1024))
+  (m/fifo utils/kebab->camel {} :fifo/threshold 1024))
 
 (def ^:private -memoized->kebab-case-string
-  (m/fifo csk/->kebab-case-string {} :fifo/threshold 1024))
+  (m/fifo utils/camel->kebab {} :fifo/threshold 1024))
 
 (defn signal-js-name
   "Convert a keyword or keyword vector path to the Datastar signal JS name.
@@ -49,21 +48,20 @@
    inserting a hyphen only before uppercase ASCII letters:
    :user-name                  → \"user-name\"   (Datastar → userName)
    :userName                   → \"user-name\"   (Datastar → userName)
-   :r0 / :r-0                  → \"r0\"          (Datastar → r0)
+   :r0                         → \"r0\"          (Datastar → r0)
+   :r-0                        → \"r-0\"         (Datastar → r-0)
    [:rows :r0 :vin]            → \"rows.r0.vin\" (Datastar → rows.r0.vin)
    [:user-profile :first-name] → \"user-profile.first-name\""
   [path]
-  (str/replace (signal-js-name path)
-               #"([A-Z])"
-               #(str "-" (str/lower-case (second %)))))
+  (-memoized->kebab-case-string (signal-js-name path)))
 
 (defn canonical-signal-path
   "`path` (a keyword or keyword vector) with each key as Datastar reports it
    back: through one kebab→camelCase→kebab round trip, the way `parse-signals`
-   reads a request's signals.  `:r0` comes back as `:r-0`, so a signal at
-   `[:rows :r0]` is stored and declared at `[:rows :r-0]`, where the value
-   the client sends for it lands, instead of under a second key that
-   serializes to the same name."
+   reads a request's signals.  `:userName` comes back as `:user-name`, so a
+   signal at `[:form :userName]` is stored and declared at
+   `[:form :user-name]`, where the value the client sends for it lands,
+   instead of under a second key that serializes to the same name."
   [path]
   (let [canonical (fn [k]
                     (keyword
@@ -395,7 +393,7 @@
 
 (defn derived-signal-path
   "The flat signal path derived from a cursor's scope and logical path.
-   (:session, [:cols 0 :width]) → :session-cols-0-width ($sessionCols0Width)."
+   (:session, [:cols 0 :width]) → :session-cols0-width ($sessionCols0Width)."
   [scope path]
   ;; Canonicalize through one camelCase→kebab round trip so the path always
   ;; matches what parse-signals produces for the wire name — segments not
@@ -405,8 +403,9 @@
   (keyword
     (-memoized->kebab-case-string
       (-memoized->camelCaseString
-        (str/join "-" (map #(if (keyword? %) (name %) (str %))
-                           (cons scope path)))))))
+        (-> (str/join "-" (map #(if (keyword? %) (name %) (str %))
+                               (cons scope path)))
+            (str/replace #"-(?=[0-9])" ""))))))
 
 (defn- versioned-policy?
   "True when the conflict policy needs base tracking (a companion signal

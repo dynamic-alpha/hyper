@@ -203,7 +203,7 @@
 
 (defn- signal-rows-get
   "Rows added by an action, each with an input bound to a signal keyed by the
-   row, named `:r0`, `:r1`: keys Datastar reports back as `r-0`, `r-1`."
+   row, named `:r0`, `:r1`."
   [_]
   (let [rows* (h/tab-cursor :rows [])]
     [:main
@@ -1460,7 +1460,7 @@
           (close-browser! browser-info))))))
 
 (deftest ^:e2e signal-keyed-by-row-keeps-what-was-typed-test
-  (testing "what's typed into a row's signal stays as rows are added, though the client reports `r0` back as `r-0`"
+  (testing "what's typed into a row's signal stays as rows are added"
     (let [browser-info (launch-browser)
           ctx          (new-context browser-info)
           page         (new-page ctx)]
@@ -1493,8 +1493,8 @@
                 (str "initial default for " id " should populate $" id)))
           (is (wait-for-text "#local-r0" "init-local-r0"))
           (is (wait-for-text "#local-camel" "init-local-camel"))
-          ;; No phantom hyphenated sibling keys (e.g. "r-0" beside "r0") in Datastar's signal tree.
-          (is (wait-for-text "#rows-keys" "r0,r1"))
+          ;; :r0 and :r-1 are the keys r0 and r-1 in Datastar's signal tree.
+          (is (wait-for-text "#rows-keys" "r-1,r0"))
           ;; 2. Action deref reads the client-initialized default back via parse-signals.
           (doseq [{:keys [id default]} signal-round-trip-cases]
             (w/click (str "#read-" id))
@@ -1509,7 +1509,7 @@
           (is (= "EDITED-0" (w/text-content "#val-nested-digit")))
           (is (= "EDITED-1" (w/text-content "#val-nested-hd")))
           (is (= "EDITED-DERIVED" (w/text-content "#val-derived-like")))
-          (is (= "r0,r1" (w/text-content "#rows-keys")))
+          (is (= "r-1,r0" (w/text-content "#rows-keys")))
           (w/click "#read-nested-digit")
           (is (wait-for-text "#last-read" (pr-str ["nested-digit" "EDITED-0"])))
           (w/click "#read-nested-hd")

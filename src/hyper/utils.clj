@@ -21,6 +21,18 @@
         ;; Prevent </script> from closing the script block in HTML parser
         (clojure.string/replace "</" "<\\/"))))
 
+(defn kebab->camel
+  "Returns s with each hyphen before a lowercase ASCII letter removed and that
+   letter in uppercase."
+  [s]
+  (clojure.string/replace s #"-[a-z]" #(clojure.string/upper-case (subs % 1))))
+
+(defn camel->kebab
+  "Returns s with each uppercase ASCII letter replaced by a hyphen and that
+   letter in lowercase."
+  [s]
+  (clojure.string/replace s #"[A-Z]" #(str "-" (clojure.string/lower-case %))))
+
 (defn parse-query-string
   "Parse a query string into a keyword-keyed map with URL-decoded values.
    Repeated keys are collected into a vector of values.
