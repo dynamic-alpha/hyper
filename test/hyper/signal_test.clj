@@ -18,6 +18,11 @@
     (is (= "userName" (signal/signal-js-name :user-name)))
     (is (= "myLongSignalName" (signal/signal-js-name :my-long-signal-name))))
 
+  (testing "a hyphen before a digit stays"
+    (is (= "r0" (signal/signal-js-name :r0)))
+    (is (= "r-0" (signal/signal-js-name :r-0)))
+    (is (= "item2Name" (signal/signal-js-name :item2-name))))
+
   (testing "vector path → dot-notation camelCase"
     (is (= "user.name" (signal/signal-js-name [:user :name])))
     (is (= "userProfile.firstName" (signal/signal-js-name [:user-profile :first-name])))
@@ -29,14 +34,14 @@
     (is (= "user-name" (signal/signal-html-name :user-name)))
     (is (= "user-name" (signal/signal-html-name :userName)))
     (is (= "r0" (signal/signal-html-name :r0)))
-    (is (= "r0" (signal/signal-html-name :r-0)))
-    (is (= "session-cols0-width" (signal/signal-html-name :session-cols-0-width))))
+    (is (= "r-0" (signal/signal-html-name :r-0)))
+    (is (= "session-cols0-width" (signal/signal-html-name :session-cols0-width))))
 
   (testing "vector path → dot-notation Datastar HTML attribute suffix"
     (is (= "user.name" (signal/signal-html-name [:user :name])))
     (is (= "user-profile.first-name" (signal/signal-html-name [:user-profile :first-name])))
     (is (= "rows.r0.vin" (signal/signal-html-name [:rows :r0 :vin])))
-    (is (= "rows.r0.vin" (signal/signal-html-name [:rows :r-0 :vin])))))
+    (is (= "rows.r-0.vin" (signal/signal-html-name [:rows :r-0 :vin])))))
 
 ;; ---------------------------------------------------------------------------
 ;; Value encoding
@@ -237,12 +242,19 @@
 (deftest canonical-signal-path-test
   (testing "a key comes back as Datastar reports it"
     (is (= :user-name (signal/canonical-signal-path :user-name)))
-    (is (= :r-0 (signal/canonical-signal-path :r0)))
-    (is (= [:rows :r-0 :vin] (signal/canonical-signal-path [:rows :r0 :vin])))
+    (is (= :r0 (signal/canonical-signal-path :r0)))
+    (is (= :r-0 (signal/canonical-signal-path :r-0)))
+    (is (= [:rows :r0 :vin] (signal/canonical-signal-path [:rows :r0 :vin])))
     (is (= [:user-name] (signal/canonical-signal-path [:userName])))))
 
+(deftest parse-signals-test
+  (testing "a key gets a hyphen before each uppercase letter only"
+    (is (= {:user-name "a" :r0 "b" :r-1 "c" :item2-name "d" :user_id "e"}
+           (signal/parse-signals
+             "{\"userName\":\"a\",\"r0\":\"b\",\"r-1\":\"c\",\"item2Name\":\"d\",\"user_id\":\"e\"}")))))
+
 (deftest signal-path-round-trip-test
-  (testing "a signal whose key the client reports back differently reads and stores what the client sent"
+  (testing "a signal at [:rows :r0 :vin] reads and stores what the client sent"
     (let [app-state* (atom (state/init-state))
           tab-id     "tab_rt"]
       (state/get-or-create-tab! app-state* "ses_1" tab-id)
@@ -252,10 +264,9 @@
                 context/*declared-signals* (atom [])]
         (let [sig (h/signal [:rows :r0 :vin] "default-vin")]
           (is (= "rows.r0.vin" (str sig)) "the client's name is unchanged")
-          (is (= {:rows {:r-0 {:vin "default-vin"}}} (get-in @app-state* [:tabs tab-id :signals])))
-          (is (= [:rows :r-0 :vin] (:path (first @context/*declared-signals*))))
-          (is (= "rows.r0.vin" (:html-name (first @context/*declared-signals*)))
-              "HTML attribute avoids hyphen-before-digit so Datastar initializes rows.r0.vin")
+          (is (= {:rows {:r0 {:vin "default-vin"}}} (get-in @app-state* [:tabs tab-id :signals])))
+          (is (= [:rows :r0 :vin] (:path (first @context/*declared-signals*))))
+          (is (= "rows.r0.vin" (:html-name (first @context/*declared-signals*))))
           (binding [context/*signals* (signal/parse-signals "{\"rows\":{\"r0\":{\"vin\":\"DUCT1234567890123\"}}}")]
             (is (= "DUCT1234567890123" @sig))))))))
 
@@ -533,7 +544,7 @@
   (testing "numeric segments round-trip the wire format"
     ;; The derived path must equal what parse-signals produces for its own
     ;; camelCase wire name, or client-reported values miss the store path.
-    (is (= :session-cols-0-width (signal/derived-signal-path :session [:cols 0 :width])))
+    (is (= :session-cols0-width (signal/derived-signal-path :session [:cols 0 :width])))
     (is (= "sessionCols0Width"
            (signal/signal-js-name (signal/derived-signal-path :session [:cols 0 :width]))))))
 
@@ -558,7 +569,7 @@
           (is (= "$sessionCols0Width" (str (->expr @w*)))))
 
         (testing "declares the signal with the current committed value"
-          (is (some #(and (= :session-cols-0-width (:path %))
+          (is (some #(and (= :session-cols0-width (:path %))
                           (= 240 (:default-val %)))
                     @context/*declared-signals*)))))
 
@@ -566,7 +577,7 @@
       (swap! app-state* assoc-in [:sessions opt-session-id :data :cols 0 :width] 300)
       (with-render-ctx app-state*
         (h/optimistic (h/session-cursor [:cols 0 :width] 240))
-        (is (some #(and (= :session-cols-0-width (:path %))
+        (is (some #(and (= :session-cols0-width (:path %))
                         (= 300 (:default-val %)))
                   @context/*declared-signals*))))))
 
@@ -611,7 +622,7 @@
 
 (deftest optimistic-sync-test
   (let [app-state* (fresh-opt-state)
-        sig-path   [:session-cols-0-width]
+        sig-path   [:session-cols0-width]
         render!    #(with-render-ctx app-state*
                       (h/optimistic (h/session-cursor [:cols 0 :width] 240)))]
     (testing "first render records the committed value as synced, no patch state"
@@ -650,7 +661,7 @@
         w*         (with-render-ctx app-state*
                      (h/optimistic (h/session-cursor [:cols 0 :width] 240)))]
     (testing "deref returns the client-reported value"
-      (binding [context/*signals* {:session-cols-0-width 300}]
+      (binding [context/*signals* {:session-cols0-width 300}]
         (is (= 300 @w*))))
 
     (testing "deref falls back to the committed value when the signal is absent"
@@ -658,14 +669,14 @@
         (is (= 240 @w*))))
 
     (testing "reset! writes the cursor, not the signal"
-      (binding [context/*signals* {:session-cols-0-width 300}]
+      (binding [context/*signals* {:session-cols0-width 300}]
         (reset! w* 500)
         (is (= 500 (get-in @app-state* [:sessions opt-session-id :data :cols 0 :width])))
-        (is (= 240 (get-in @app-state* [:tabs opt-tab-id :signals :session-cols-0-width]))
+        (is (= 240 (get-in @app-state* [:tabs opt-tab-id :signals :session-cols0-width]))
             "tab signal state is untouched — down-sync patches the client")))
 
     (testing "swap! operates on the committed value"
-      (binding [context/*signals* {:session-cols-0-width 300}]
+      (binding [context/*signals* {:session-cols0-width 300}]
         (swap! w* + 10)
         (is (= 510 (get-in @app-state* [:sessions opt-session-id :data :cols 0 :width])))))))
 

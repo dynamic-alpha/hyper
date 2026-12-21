@@ -35,10 +35,10 @@
    The handler's return value becomes :result; an uncaught throw becomes
    :error.  Because the ref is the caller's, the handler may also write it
    directly for richer (e.g. per-file) status."
-  (:require [camel-snake-kebab.core :as csk]
-            [hyper.actions :as actions]
+  (:require [hyper.actions :as actions]
             [hyper.datastar :as datastar]
-            [hyper.signal :as signal]))
+            [hyper.signal :as signal]
+            [hyper.utils :as utils]))
 
 ;; ---------------------------------------------------------------------------
 ;; Status ref
@@ -149,6 +149,6 @@
   (reduce-kv (fn [m k v]
                (if (file-map? v)
                  m
-                 (assoc m (keyword (csk/->kebab-case-string k)) v)))
+                 (assoc m (keyword (utils/camel->kebab k)) v)))
              {}
              (or multipart-params {})))

@@ -32,6 +32,13 @@
   around the `expr`, throws at compile time. Before, it called the client
   function `name`. Rename the local, or call `clojure.core/name` or
   `js/name`.
+- Signal names convert between keywords and camelCase as Datastar converts
+  them: only a hyphen before a lowercase letter becomes an uppercase letter.
+  A kebab-case keyword such as `:user-id` is `$userId` as before. A name
+  with an underscore or a digit keeps it: a request key `user_id` reads as
+  `:user_id` and `item2Name` as `:item2-name`. Before, they read as
+  `:user-id` and `:item-2-name`, not as the user wrote them. The keys in a
+  signal's value and the field names of an upload convert the same way.
 
 ### Features
 
@@ -182,11 +189,10 @@
 - Large components - A `defc` with more than 64KB of compiled JavaScript or
   about 2000 source map segments no longer fails to compile.
 
-- Signal paths - A signal whose path has a key Datastar reports back
-  differently, as `(h/signal [:rows :r0 :vin] "")`, whose `r0` comes back as
-  `:r-0`, is stored under the key the client's value arrives at. Before, the
-  server kept the default under `:r0` beside the client's value under `:r-0`,
-  both sent as `r0`, so a patch could reset what was typed to the default.
+- Signal paths - A signal whose path has a digit after a letter, as
+  `(h/signal [:rows :r0 :vin] "")`, reads the value the client sends. Before,
+  the client's value arrived under `:r-0`, so an action read the default and
+  a patch could reset what was typed to the default.
 
 - Server restarts - A page whose event stream ends, as when its server stops
   or restarts or a proxy closes the stream, reconnects on its own a second
