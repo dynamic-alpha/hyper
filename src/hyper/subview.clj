@@ -38,6 +38,41 @@
 ;; Registry access
 ;; ---------------------------------------------------------------------------
 
+(def ^:private dep-pending (Object.))
+(def ^:private dep-error (Object.))
+
+(defn peek-dep
+  "Read `dep`'s current value without blocking, for change detection before
+   and after a watch is attached.
+
+   Uses 3-arg non-blocking `deref` for `IBlockingDeref` sources (promises,
+   futures, async refs), checks `realized?` for `IPending` sources, and falls
+   back to regular `deref` for other `IDeref` sources.  Unrealized sources
+   and non-`IDeref` Watchables return a sentinel distinct from any realized
+   value (including `nil`)."
+  [dep]
+  (cond
+    (instance? clojure.lang.IBlockingDeref dep)
+    (try
+      (.deref ^clojure.lang.IBlockingDeref dep 0 dep-pending)
+      (catch java.util.concurrent.CancellationException _ [dep-error ::cancelled])
+      (catch java.util.concurrent.ExecutionException e [dep-error (.getCause e)])
+      (catch Exception e [dep-error e]))
+
+    (instance? clojure.lang.IPending dep)
+    (if (and (.isRealized ^clojure.lang.IPending dep)
+             (instance? clojure.lang.IDeref dep))
+      (try
+        (.deref ^clojure.lang.IDeref dep)
+        (catch Exception e [dep-error e]))
+      dep-pending)
+
+    (instance? clojure.lang.IDeref dep)
+    (.deref ^clojure.lang.IDeref dep)
+
+    :else
+    dep-pending))
+
 (defn get-subview
   "Retrieve a subview's spec from app-state."
   [app-state* tab-id sid]
@@ -187,7 +222,7 @@
    - :scope       :render (default) | :mount — sweep lifetime (see below)
    - :render-fn   thunk returning hiccup (render-bearing subviews)
    - :html-id     the element id targeted by partial fragments
-   - :dep-vals    snapshot of (mapv deref deps) at last render
+   - :dep-vals    snapshot of (mapv peek-dep deps) at last render
    - :action-idx  the render's position counter when the body started, so a
                   partial render numbers what it draws as a full render does
    - :nested-ids  ids of the subviews registered by the body's last render
@@ -654,7 +689,7 @@
                                                    (:view-scope spec sid)
                                                    {:dep-paths (:region-dep-paths spec #{})})]
     (let [;; What the body reads, as render-reactive! records it.
-          dep-vals   (mapv deref deps)
+          dep-vals   (mapv peek-dep deps)
           body       (realize (render-fn))
           drawn      @context/*registered-subview-ids*
           [_ hiccup] (resolve-region-id sid sid drawn body)
@@ -941,7 +976,7 @@
           (vswap! dep-paths conj path))))
     (when-let [^java.util.HashMap vals (.-vals c)]
       (when-not (.containsKey vals source)
-        (.put vals source @source))))
+        (.put vals source (peek-dep source)))))
   nil)
 
 (defn- unmount-view!
@@ -1223,7 +1258,7 @@
             ;; check, firing two partials — that is deliberate: a redundant partial
             ;; is idempotent, whereas dropping the check would reopen a lost-update
             ;; race for a fetch that landed before the watch was attached.
-            (when (and dep-vals (not= dep-vals (mapv deref deps)))
+            (when (and dep-vals (not= dep-vals (mapv peek-dep deps)))
               (if (= on-change :full) (trigger-render!) (trigger-partial! sid))))))
         ;; The region's watches hold the sources, so releasing these does not
         ;; dispose them.
@@ -1362,7 +1397,7 @@
    - Otherwise: reuse the existing cell (no refetch)."
   [app-state* tab-id session-id store-path user-deps fetch-fn]
   (let [existing (get-in @app-state* store-path)
-        cur-vals (mapv deref user-deps)]
+        cur-vals (mapv peek-dep user-deps)]
     (cond
       (nil? existing)
       (let [cell (atom {:status :loading})]
@@ -1413,7 +1448,7 @@
             ;; Snapshot deps before rendering, and render against the snapshot, so
             ;; the cached :dep-vals matches what the body shows.  A fetch that lands
             ;; after this is then a genuine change the watch (or wiring) reacts to.
-            dep-vals                     (mapv deref deps)
+            dep-vals                     (mapv peek-dep deps)
             [body action-idx nested-ids] (run-region-body path component-id #(render-fn (first dep-vals)))
             [id hiccup]                  (resolve-region-id component-id component-id nested-ids body)
             _                            (check-region-unique! tab-id id)

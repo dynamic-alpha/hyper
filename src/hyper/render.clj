@@ -59,9 +59,10 @@
                                route-name)))
 
 (defn- route-watch-values
-  "The current value of each reference (IRef) source in `sources` (nil for others)."
+  "The current value of each reference (IRef) source in `sources` (nil for others),
+   read without blocking."
   [sources]
-  (mapv #(when (instance? clojure.lang.IRef %) (deref %)) sources))
+  (mapv #(when (instance? clojure.lang.IRef %) (subview/peek-dep %)) sources))
 
 (defn get-render-fn
   "Get the render function for a tab."
