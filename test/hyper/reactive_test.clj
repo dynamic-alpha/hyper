@@ -588,3 +588,131 @@
                      (h/reactive [c*]
                                  [:input {:data-bind name*}]))))]
     (is (str/includes? (:body-html result) "data-bind=\"userName\""))))
+
+;; ---------------------------------------------------------------------------
+;; Non-blocking dep snapshotting (IBlockingDeref, IPending, Watchable-only)
+;; ---------------------------------------------------------------------------
+
+(defn- promise-ref
+  "An IRef + IBlockingDeref backed by a promise, notifying watches on deliver."
+  []
+  (let [p        (promise)
+        watches* (atom {})
+        r        (reify
+                   clojure.lang.IDeref
+                   (deref [_] @p)
+                   clojure.lang.IBlockingDeref
+                   (deref [_ ms nf] (deref p ms nf))
+                   clojure.lang.IRef
+                   (addWatch [this k f]
+                     (swap! watches* assoc k f)
+                     this)
+                   (removeWatch [this k]
+                     (swap! watches* dissoc k)
+                     this)
+                   (getWatches [_] @watches*))]
+    {:ref      r
+     :deliver! (fn [v]
+                 (deliver p v)
+                 (doseq [[k f] @watches*]
+                   (f k r nil v)))}))
+
+(deftest test-reactive-blocking-deref-does-not-block
+  (testing "h/reactive uses non-blocking 3-arg deref for IBlockingDeref deps"
+    (let [{:keys [ref deliver!]} (promise-ref)
+          t0                     (System/nanoTime)
+          _                      (future (Thread/sleep 300) (deliver! :done))
+          res                    (ht/test-page
+                                   (fn [_]
+                                     (h/reactive [ref]
+                                                 (let [v (deref ref 0 ::pending)]
+                                                   [:span (if (= ::pending v) "loading" (name v))]))))
+          ms                     (/ (- (System/nanoTime) t0) 1e6)]
+      (is (< ms 200) (str "should render placeholder immediately, took " ms "ms"))
+      (is (= "<span id=\"r_test-tab_1\">loading</span>" (:body-html res))))))
+
+(deftest test-reactive-blocking-deref-wiring-and-partial-render
+  (testing "wiring while pending does not block; delivery triggers partial render"
+    (let [{:keys [ref deliver!]} (promise-ref)
+          other*                 (atom :a)
+          app*                   (atom (state/init-state))
+          partials*              (atom [])
+          page                   (fn [_]
+                                   (h/reactive {:key :async-dep} [ref other*]
+                                               (let [v (deref ref 0 ::pending)]
+                                                 [:span (str (name @other*) ":"
+                                                             (if (= ::pending v) "loading" (pr-str v)))])))]
+      (state/get-or-create-tab! app* "S" "T")
+      (render/register-render-fn! app* "T" page)
+      (swap! app* assoc-in [:tabs "T" :renderer]
+             {:trigger-render!  (fn [])
+              :trigger-partial! #(swap! partials* conj %)})
+      (let [t0  (System/nanoTime)
+            res (render/render-tab app* "S" "T")
+            ms  (/ (- (System/nanoTime) t0) 1e6)]
+        (is (< ms 200) "render + wire-subviews! must not block while pending")
+        (is (= "<span id=\"r_T_async-dep\">a:loading</span>" (:body-html res)))
+        (is (empty? @partials*) "no spurious partial while still pending"))
+      ;; A partial render triggered by another dep while still pending must not block.
+      (reset! other* :b)
+      (is (= ["r_T_async-dep"] @partials*))
+      (let [t0   (System/nanoTime)
+            html (subview/partial-render app* "T" "r_T_async-dep")
+            ms   (/ (- (System/nanoTime) t0) 1e6)]
+        (is (< ms 200) "partial-render must not block while pending")
+        (is (str/includes? html ">b:loading</span>")))
+      ;; Delivering fires the watch and partial-render sees the delivered value.
+      (reset! partials* [])
+      (deliver! :ready)
+      (is (= ["r_T_async-dep"] @partials*))
+      (is (str/includes? (subview/partial-render app* "T" "r_T_async-dep") ">b::ready</span>"))))
+
+  (testing "delivery between render and wire-subview! (including nil) is caught up"
+    (doseq [delivered [:done nil]]
+      (let [{:keys [ref deliver!]} (promise-ref)
+            app*                   (atom (state/init-state))
+            partials*              (atom [])
+            page                   (fn [_]
+                                     (h/reactive {:key :r} [ref]
+                                                 (let [v (deref ref 0 ::pending)]
+                                                   [:span (if (= ::pending v) "loading" (pr-str v))])))]
+        (state/get-or-create-tab! app* "S" "T")
+        (render/register-render-fn! app* "T" page)
+        ;; Render before renderer is attached (watches not wired yet).
+        (is (= "<span id=\"r_T_r\">loading</span>" (:body-html (render/render-tab app* "S" "T"))))
+        ;; Deliver while unwired.
+        (deliver! delivered)
+        ;; Attach renderer and wire — should detect transition from pending -> delivered.
+        (swap! app* assoc-in [:tabs "T" :renderer]
+               {:trigger-render!  (fn [])
+                :trigger-partial! #(swap! partials* conj %)})
+        (subview/wire-subview! app* "T" "r_T_r")
+        (is (= ["r_T_r"] @partials*) (str "catch-up partial expected for delivered=" (pr-str delivered)))))))
+
+(deftest test-reactive-ipending-and-watchable-only-deps
+  (testing "unrealized IPending dep is not forced during render"
+    (let [forced? (atom false)
+          d       (delay (reset! forced? true) :val)
+          r       (reify
+                    clojure.lang.IDeref (deref [_] @d)
+                    clojure.lang.IPending (isRealized [_] (realized? d))
+                    clojure.lang.IRef
+                    (addWatch [this _ _] this)
+                    (removeWatch [this _] this)
+                    (getWatches [_] {}))
+          res     (ht/test-page
+                    (fn [_]
+                      (h/reactive [r]
+                                  [:span (if (realized? r) (name @r) "pending")])))]
+      (is (false? @forced?))
+      (is (= "<span id=\"r_test-tab_1\">pending</span>" (:body-html res)))))
+
+  (testing "Watchable source without IDeref works in h/reactive"
+    (let [src (reify proto/Watchable
+                (-add-watch [_ _ _])
+                (-remove-watch [_ _])
+                (-dispose [_]))
+          res (ht/test-page
+                (fn [_]
+                  (h/reactive [src] [:span "ok"])))]
+      (is (= "<span id=\"r_test-tab_1\">ok</span>" (:body-html res))))))

@@ -130,6 +130,13 @@
 
 ### Bug Fixes
 
+- Blocking deps in regions - `h/reactive`, `h/async`, views, and route
+  `:watches` now snapshot `IBlockingDeref` dependencies with non-blocking
+  3-arg `deref` (and check `realized?` on `IPending` sources) instead of
+  blocking 1-arg `deref`. A region whose dependency implements
+  `IBlockingDeref` and reads it with `(deref dep 0 ::pending)` now renders
+  its placeholder immediately instead of blocking for the full computation.
+
 - Lazy page content - The lazy parts of a page's hiccup (`for`, `map`, fns and
   derefs) are evaluated within the page's error boundary. An exception in one
   now renders the error page. Before, it failed the render.
