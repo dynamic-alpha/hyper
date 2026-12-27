@@ -327,6 +327,53 @@
       (let [after (ht/test-action (ht/test-page page) "search" {:value "clojure"})]
         (is (= ["clojure" ""] (get-in after [:cursors :tab :query])))))))
 
+(deftest test-action-with-locals
+  (let [table-page (fn [_req]
+                     (let [selected* (h/tab-cursor :selected nil)
+                           filter*   (h/signal :filter "all")]
+                       [:div
+                        [:input {:data-bind filter*}]
+                        [:div {:data-on:click
+                               (h/expr
+                                 (let [col (some-> (.closest evt.target "[data-col]") .-dataset .-col)
+                                       row (some-> (.closest evt.target "[data-row]") .-dataset .-row)]
+                                   (when (and col row)
+                                     (h/action {:as "select-cell"}
+                                               (reset! selected* [row col])))))}]
+                        [:div {:data-on:keydown
+                               (h/expr
+                                 (let [row-id (some-> (.closest evt.target "[data-row]") .-dataset .-row)]
+                                   (when row-id
+                                     (h/action {:as "select-with-context"}
+                                               (reset! selected* [row-id $key @filter*])))))}]]))]
+    (testing "binds browser locals from :locals map"
+      (let [page  (ht/test-page table-page)
+            after (ht/test-action page "select-cell" {:locals {:col "status" :row "r1"}})]
+        (is (= ["r1" "status"] (get-in after [:cursors :tab :selected])))))
+
+    (testing "omitted keys in :locals bind to nil"
+      (let [page  (ht/test-page table-page)
+            after (ht/test-action page "select-cell" {:locals {:col "status"}})]
+        (is (= [nil "status"] (get-in after [:cursors :tab :selected])))))
+
+    (testing "omitting :locals binds all browser locals to nil"
+      (let [page  (ht/test-page table-page)
+            after (ht/test-action page "select-cell")]
+        (is (= [nil nil] (get-in after [:cursors :tab :selected])))))
+
+    (testing "works alongside :signals and client params, including kebab-case locals"
+      (let [page  (ht/test-page table-page)
+            after (ht/test-action page "select-with-context"
+                                  {:key     "Enter"
+                                   :signals {:filter "open"}
+                                   :locals  {:row-id "r42"}})]
+        (is (= ["r42" "Enter" "open"] (get-in after [:cursors :tab :selected])))))
+
+    (testing "accepts symbol and string keys in :locals"
+      (let [page  (ht/test-page table-page)
+            after (ht/test-action page "select-cell" {:locals {'col "status" "row" "r1"}})]
+        (is (= ["r1" "status"] (get-in after [:cursors :tab :selected])))))))
+
 (deftest test-action-modifies-global-cursors
   (testing "action can modify global state"
     (let [result (ht/test-page
