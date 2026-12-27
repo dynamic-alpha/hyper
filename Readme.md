@@ -3013,6 +3013,14 @@ signal missing from `:signals` reads as its default value:
 (ht/test-action result "send" {:signals {:draft "Which funds?"}})
 ```
 
+Pass `:locals` to supply browser locals captured by an `h/action` nested inside
+`h/expr`. Keys bind the corresponding browser-local symbols in the action body,
+and omitted keys bind to `nil`:
+
+```clojure
+(ht/test-action result "select-cell" {:locals {:col "status" :row "r1"}})
+```
+
 ### Full workflow
 
 Chain `test-page` → `test-action` → `test-page` to verify the full

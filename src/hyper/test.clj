@@ -26,6 +26,7 @@
        (let [result2 (ht/test-page my-page {:app-state (:app-state result)})]
          (assert (str/includes? (:body-html result2) \"Count: 1\"))))"
   (:require [dev.onionpancakes.chassis.core :as c]
+            [hyper.actions :as actions]
             [hyper.context :as context]
             [hyper.effects :as effects]
             [hyper.lifecycle :as lifecycle]
@@ -273,6 +274,18 @@
              {}
              signals))
 
+(defn- action-params
+  "Transform `test-action` client-params into the map passed to the action fn.
+   Strips `:signals` (bound separately) and maps `:locals` to the internal
+   browser-locals transport key with keyword keys."
+  [client-params]
+  (let [params (dissoc client-params :signals :locals)]
+    (if (contains? client-params :locals)
+      (assoc params
+             (keyword (:key actions/locals-param))
+             (some-> (:locals client-params) (update-keys keyword)))
+      params)))
+
 (defn test-action
   "Execute a named action from a test-page result and return a state snapshot.
 
@@ -284,11 +297,17 @@
    action-name:   The :as name (or action-id) of the action to execute.
    client-params: Optional map of client params (e.g. {:value \"hello\"}).
                    Simulates $value, $checked, $key, $form-data, etc.
-                   It may also hold :signals, the signal values the client
-                   sends with the action, keyed by the path given to
-                   h/signal (e.g. {:signals {:draft \"hi\" [:user :name] \"Al\"}}).
-                   A signal read in the action gives its value from :signals,
-                   or its default value when :signals does not have it.
+                   It may also hold:
+                   - :signals — signal values the client sends with the action,
+                     keyed by the path given to h/signal (e.g.
+                     {:signals {:draft \"hi\" [:user :name] \"Al\"}}).
+                     A signal read in the action gives its value from :signals,
+                     or its default value when :signals does not have it.
+                   - :locals — map of browser-local values captured by an
+                     h/action nested inside h/expr (e.g.
+                     {:locals {:col \"status\" :row \"r1\"}}). Keys (keywords,
+                     symbols, or strings) bind the matching browser-local
+                     symbols in the action body; omitted locals bind to nil.
 
    Returns a map:
    - :cursors    — Cursor values after the action executed:
@@ -321,6 +340,11 @@
            after  (ht/test-action result \"send\" {:signals {:draft \"Which funds?\"}})]
        (is (= [\"Which funds?\"] (get-in after [:cursors :tab :messages]))))
 
+     ;; With browser locals captured from an enclosing h/expr
+     (let [result (ht/test-page table-page)
+           after  (ht/test-action result \"select-cell\" {:locals {:col \"status\" :row \"r1\"}})]
+       (is (= [\"r1\" \"status\"] (get-in after [:cursors :tab :selected]))))
+
      ;; Assert on effects
      (let [result (ht/test-page my-page)
            after  (ht/test-action result \"publish\")]
@@ -348,7 +372,7 @@
                  context/*signals*     (nest-signals (:signals client-params))
                  context/*action-name* (:as action)
                  effects/*pending*     (effects/init-pending)]
-         ((:fn action) (dissoc client-params :signals))
+         ((:fn action) (action-params client-params))
          ;; Read route AFTER execution so navigate! changes are reflected
          (let [route (get-in @app-state* [:tabs tab-id :route])]
            {:cursors   (cursors-snapshot app-state* session-id tab-id route)
