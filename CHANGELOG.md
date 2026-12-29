@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 — 2026-12-29
 
 ### Upgrading
 
@@ -46,6 +46,7 @@
   browser locals its body uses and binds them on the server:
   `(h/expr (let [q evt.target.value] (h/action (search! q))))`. A browser
   local in the action's options throws.
+  `hyper.test/test-action` accepts `:locals` to supply them in tests.
 
 - Views - A fn heading a hiccup vector, as in `[order-row {:key id :order
   order}]`, is a view: an instance with the page's form-1 / form-2 / form-3
