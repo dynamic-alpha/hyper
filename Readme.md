@@ -805,7 +805,7 @@ decides where code runs, not the syntax.
 
 | Form | Treatment |
 |---|---|
-| Locals from surrounding scope | Spliced at runtime — signals become `$refs`, values become JS literals |
+| Locals and `def` constants from surrounding scope | Spliced at runtime — signals become `$refs`, values become JS literals |
 | `(reset! sig v)` / `(swap! sig f & args)` | Client-side signal assignment |
 | `@sig` | Signal reference (`$name`) |
 | `(:kw m)` keyword calls | Evaluated as Clojure, spliced as literals |

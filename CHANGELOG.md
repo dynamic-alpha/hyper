@@ -130,6 +130,14 @@
 
 ### Bug Fixes
 
+- `def` vars in `h/expr` - Non-function Clojure `def` vars (unqualified or
+  qualified constants such as CSS class strings, maps, vectors, numbers, and
+  booleans) now splice at runtime in `h/expr` (including map-key and value
+  positions), matching lexical locals and respecting browser-local shadowing.
+  Calling a `def` value var in `h/expr` fails at compile time. Before, a
+  `def` var compiled to an unbound JS identifier and threw a `ReferenceError`
+  in the browser.
+
 - Blocking deps in regions - `h/reactive`, `h/async`, views, and route
   `:watches` now snapshot `IBlockingDeref` dependencies with non-blocking
   3-arg `deref` (and check `realized?` on `IPending` sources) instead of

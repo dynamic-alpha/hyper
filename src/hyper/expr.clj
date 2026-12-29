@@ -14,9 +14,12 @@
 
    **Boundary inference** — what is Clojure and what is client-side:
 
-   - Locals (anything bound in the surrounding scope) splice at runtime:
-     signal objects become `$signal` references, plain values become JS
-     literals.  No unquoting needed.
+   - Locals (anything bound in the surrounding scope) and non-function
+     Clojure `def` vars (unqualified or qualified constants, CSS class
+     strings, maps, vectors, static signals) splice at runtime: signal
+     objects become `$signal` references, plain values become JS literals.
+     No unquoting needed.  A browser binding inside the expression shadows
+     an unqualified local or var of the same name.
    - `(reset! sig v)` / `(swap! sig f & args)` on a signal local compile
      to assignments: `$sig = ...`.
    - `@sig` (deref of a local) becomes a `$sig` reference.
@@ -136,19 +139,22 @@
     server-form))
 
 (defn- call-marker
-  "Expands the marker for a call with a render local as head.
+  "Expands the marker for a call with a render local or Clojure var as head.
    Returns the call if f is a browser local.
-   Throws if f is a render local.
+   Throws otherwise.
    The message names clojure.core/f if that var exists, or js/f otherwise."
-  [_ env f & args]
+  [_ env kind f & args]
   (if (browser-local? (:locals env) f)
     (cons f args)
     (let [client-f (if (resolve (symbol "clojure.core" (name f)))
                      (symbol "clojure.core" (name f))
-                     (symbol "js" (name f)))]
-      (throw (ex-info (str "Render local " f " cannot be called in an expression. "
-                           "Rename the local, or call " client-f ".")
-                      {:local f})))))
+                     (symbol "js" (name f)))
+          var?     (= kind :var)]
+      (throw (ex-info (str (if var? "Var " "Render local ")
+                           f " cannot be called in an expression. "
+                           (if var? "Rename it, or call " "Rename the local, or call ")
+                           client-f ".")
+                      {(if var? :var :local) f})))))
 
 (def ^:private compiler-macros
   {'expr {'raw           expr-raw
@@ -262,6 +268,46 @@
        (when-let [v (try (resolve sym) (catch Exception _ nil))]
          (boolean (:hyper/browser-locals (meta v))))))
 
+(def ^:private browser-globals
+  "Implicit Datastar expression variables that always stay client-side even
+   if the caller's namespace defines a var of the same name."
+  #{'evt 'el})
+
+(defn- value-var?
+  "True when `sym` resolves (in the caller's ns at macro-expansion) to a
+   non-core, non-macro, bound Clojure Var whose value is not a function,
+   multimethod, or non-signal reference — e.g. a top-level `def` constant
+   (CSS class string, number, boolean, nil, keyword, map, vector, set) or a
+   static signal / RawExpr."
+  [sym]
+  (and (symbol? sym)
+       (not (contains? browser-globals sym))
+       (not= "js" (namespace sym))
+       (not (str/starts-with? (name sym) "$"))
+       (not (special-symbol? sym))
+       (when-let [v (try (resolve sym) (catch Exception _ nil))]
+         (and (var? v)
+              (not= 'clojure.core (ns-name (.ns ^clojure.lang.Var v)))
+              (not (:macro (meta v)))
+              (not (:hyper/datastar-expr (meta v)))
+              (bound? v)
+              (let [val (deref v)]
+                (and (not (fn? val))
+                     (not (instance? clojure.lang.MultiFn val))
+                     (or (datastar/datastar-expr? val)
+                         (not (instance? clojure.lang.IDeref val)))))))))
+
+(defn- expr-value-vars
+  "Return the distinct unqualified symbols appearing in `forms` that are not
+   in `env-locals` and resolve to spliceable Clojure value vars."
+  [forms env-locals]
+  (into []
+        (comp (filter simple-symbol?)
+              (remove env-locals)
+              (distinct)
+              (filter value-var?))
+        (tree-seq coll? seq forms)))
+
 (defn- add-placeholder!
   "Register expr for runtime splicing; returns the placeholder symbol.
    mode is :value (signals -> $ref, other values -> JS literal) or
@@ -273,11 +319,18 @@
 
 (defn- infer-boundary
   "Transform form, replacing Clojure-side expressions with placeholders.
-   env-locals is the set of locally-bound symbols from &env."
-  [form env-locals pairs*]
+   env-locals is the set of locally-bound symbols from &env.
+   var-syms is the set of unqualified value-var symbols resolved from the
+   caller's namespace."
+  [form env-locals var-syms pairs*]
   (letfn [(clj? [sym] (and (symbol? sym) (contains? env-locals sym)))
+          (vvar? [sym] (and (symbol? sym) (contains? var-syms sym)))
           (xf [node]
             (cond
+              ;; 'form — leave quoted forms untouched
+              (and (seq? node) (= 'quote (first node)))
+              node
+
               ;; ~form — explicit splice
               (and (seq? node) (= 'clojure.core/unquote (first node)))
               (add-placeholder! pairs* (second node) :value)
@@ -343,7 +396,14 @@
               ;; calls: keep the head symbol (or @action head) client-side,
               ;; transform arguments
               (and (seq? node) (clj? (first node)))
-              (list* 'expr/call (first node) (map xf (rest node)))
+              (list* 'expr/call :local (first node) (map xf (rest node)))
+
+              (and (seq? node) (vvar? (first node)))
+              (list* 'expr/call :var (first node) (map xf (rest node)))
+
+              (and (seq? node) (qualified-symbol? (first node)) (value-var? (first node)))
+              (throw (ex-info (str "Var " (first node) " cannot be called in an expression.")
+                              {:var (first node)}))
 
               (seq? node)
               (let [[head & args] node]
@@ -354,6 +414,12 @@
               (vector? node) (mapv xf node)
               (map? node)    (into {} (map (fn [[k v]] [(xf k) (xf v)])) node)
               (set? node)    (into #{} (map xf) node)
+
+              ;; Qualified Clojure value var (Squint :locals only matches
+              ;; simple symbols, and qualified symbols cannot be shadowed by
+              ;; browser locals)
+              (and (qualified-symbol? node) (value-var? node))
+              (add-placeholder! pairs* node :value)
 
               :else node))]
     (xf form)))
@@ -475,12 +541,16 @@
    runtime.  See the hyper.expr namespace docs for boundary rules."
   [& forms]
   (let [env-locals (set (keys &env))
+        var-syms   (expr-value-vars forms env-locals)
+        var-set    (set var-syms)
         pairs*     (atom [])
         locals*    (atom {})
-        render     (into {} (map (fn [sym] [sym (add-placeholder! pairs* sym :value)])) env-locals)
+        render     (into {}
+                         (map (fn [sym] [sym (add-placeholder! pairs* sym :value)]))
+                         (concat env-locals var-syms))
         compiled   (binding [*action-locals*       locals*
                              *render-placeholders* (set (vals render))]
-                     (compile-form* (infer-boundary (cons 'do forms) env-locals pairs*) render))
+                     (compile-form* (infer-boundary (cons 'do forms) env-locals var-set pairs*) render))
         template   (:js compiled)
         names      (:used-core-vars compiled)
         pairs      (into []

@@ -309,3 +309,92 @@
   (testing "a :hyper/datastar-expr form without :hyper/browser-locals gets no browser locals"
     (is (= "(() => { const q_1 = evt.detail; return @fixed();  })()"
            (str (->expr (let [q evt.detail] (fixed-expr q))))))))
+
+;; ---------------------------------------------------------------------------
+;; Namespace def vars
+;; ---------------------------------------------------------------------------
+
+(def ^:private hidden-cls "invisible opacity-0")
+(def ^:private max-items 25)
+(def ^:private default-flag false)
+(def ^:private empty-val nil)
+(def ^:private cls-map {:active "is-active"})
+(def ^:dynamic *dynamic-cls* "initial-cls")
+(def ^:private server-atom (atom 1))
+
+(deftest test-def-var-splicing
+  (testing "unqualified def vars splice in map-key and value positions like locals"
+    (let [open*     (local-sig "open" false)
+          local-cls hidden-cls
+          strip-gen #(str/replace % #"G__\d+" "G__N")]
+      (is (= (strip-gen (str (->expr {local-cls (not @open*)})))
+             (strip-gen (str (->expr {hidden-cls (not @open*)})))))
+      (is (str/includes? (str (->expr {hidden-cls (not @open*)}))
+                         "['invisible opacity-0'] = hyper_sc.not($_open)"))
+      (is (= (str (->expr (when @open* local-cls)))
+             (str (->expr (when @open* hidden-cls)))))
+      (is (= "((hyper_sc.truth_($_open)) ? ('invisible opacity-0') : (null))"
+             (str (->expr (when @open* hidden-cls)))))))
+
+  (testing "qualified def vars splice in map-key and value positions"
+    (let [open* (local-sig "open" false)]
+      (is (str/includes? (str (->expr {hyper.expr-test/hidden-cls (not @open*)}))
+                         "['invisible opacity-0'] = hyper_sc.not($_open)"))
+      (is (= "((hyper_sc.truth_($_open)) ? ('invisible opacity-0') : (null))"
+             (str (->expr (when @open* hyper.expr-test/hidden-cls)))))))
+
+  (testing "various non-function def constant types splice cleanly"
+    (is (= "($n = 25)" (str (->expr (set! $n max-items)))))
+    (is (= "($flag = false)" (str (->expr (set! $flag default-flag)))))
+    (is (= "($v = null)" (str (->expr (set! $v empty-val)))))
+    (is (= "($m = {active: 'is-active'})" (str (->expr (set! $m cls-map)))))
+    (is (= "($cls = 'is-active')" (str (->expr (set! $cls (:active cls-map)))))))
+
+  (testing "var values are read at runtime (supports dynamic binding and REPL redef)"
+    (let [render-expr (fn [] (str (->expr (when $open *dynamic-cls*))))]
+      (is (= "((hyper_sc.truth_($open)) ? ('initial-cls') : (null))" (render-expr)))
+      (binding [*dynamic-cls* "rebound-cls"]
+        (is (= "((hyper_sc.truth_($open)) ? ('rebound-cls') : (null))" (render-expr))))))
+
+  (testing "lexical local shadows def var of the same name"
+    #_{:clj-kondo/ignore [:unused-binding]}
+    (let [hidden-cls "from-local"]
+      (is (= "((hyper_sc.truth_($open)) ? ('from-local') : (null))"
+             (str (->expr (when $open hidden-cls)))))))
+
+  (testing "browser let/fn bindings shadow unqualified def vars"
+    (is (= "(() => { const hidden_cls_1 = \"browser\"; return hidden_cls_1;  })()"
+           (str (->expr (let [hidden-cls "browser"] hidden-cls)))))
+    (is (= "(() => { const hidden_cls_1 = 'invisible opacity-0'; return hidden_cls_1;  })()"
+           (str (->expr (let [hidden-cls hidden-cls] hidden-cls)))))
+    (is (= "(function (hidden_cls) { return hidden_cls;  })(\"x\")"
+           (str (->expr ((fn [hidden-cls] hidden_cls) "x"))))))
+
+  (testing "quoted def vars are not spliced"
+    (is (= "\"hidden-cls\"" (str (->expr 'hidden-cls))))
+    (is (= "\"hyper.expr-test/hidden-cls\"" (str (->expr 'hyper.expr-test/hidden-cls)))))
+
+  (testing "calling a def value var throws at compile time unless shadowed by a browser local"
+    (is (= "Var hidden-cls cannot be called in an expression. Rename it, or call js/hidden-cls."
+           (binding [*ns* (the-ns 'hyper.expr-test)]
+             (try (eval '(hyper.expr/->expr (hidden-cls 1)))
+                  nil
+                  (catch Exception e (ex-message (ex-cause e)))))))
+    (is (= "Var hyper.expr-test/hidden-cls cannot be called in an expression."
+           (binding [*ns* (the-ns 'hyper.expr-test)]
+             (try (eval '(hyper.expr/->expr (hyper.expr-test/hidden-cls 1)))
+                  nil
+                  (catch Exception e (ex-message (ex-cause e)))))))
+    (is (= "(() => { const hidden_cls_1 = (function (x) { return x;  }); return hidden_cls_1(1);  })()"
+           (str (->expr (let [hidden-cls (fn [x] x)] (hidden-cls 1)))))))
+
+  (testing "non-signal IDeref vars (like atoms) are not spliced as broken literals"
+    (is (str/includes? (str (->expr @server-atom)) "hyper_sc.deref")))
+
+  (testing "a def var referenced inside a nested h/action is not captured as a browser local"
+    (let [app-state* (new-tab)]
+      (rendering app-state*
+                 (let [out (str (h/expr (let [q evt.target.value]
+                                          (h/action (reset! (h/tab-cursor :hit) [q hidden-cls])))))]
+                   (is (str/includes? out "{\"q\": q_"))
+                   (is (not (str/includes? out "\"hidden-cls\""))))))))
