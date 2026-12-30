@@ -8,6 +8,7 @@
             [hyper.component.bundle :as component.bundle]
             [hyper.context :as context]
             [hyper.lifecycle :as lifecycle]
+            [hyper.render.error :as render.error]
             [hyper.routes :as routes]
             [hyper.subview :as subview]
             [hyper.utils :as utils]
@@ -62,7 +63,13 @@
   "The current value of each reference (IRef) source in `sources` (nil for others),
    read without blocking."
   [sources]
-  (mapv #(when (instance? clojure.lang.IRef %) (subview/peek-dep %)) sources))
+  (mapv #(when (instance? clojure.lang.IRef %)
+           (try
+             (subview/peek-dep %)
+             (catch Throwable e
+               (when (lifecycle/fatal-error? e) (throw e))
+               nil)))
+        sources))
 
 (defn get-render-fn
   "Get the render function for a tab."
@@ -266,20 +273,61 @@
           children)))
     hiccup))
 
+(defn- serialize-body
+  [raw-body]
+  (let [body (unwrap-body raw-body)]
+    (if (vector? body)
+      (c/html body)
+      (apply str (map c/html body)))))
+
+(defn render-error-html
+  "Invoke `render-error-fn` for `error` and `req`, serialize its hiccup to
+   HTML, and fall back to `render.error/minimal` if `render-error-fn` or
+   serialization fails."
+  [render-error-fn error req]
+  (let [err-fn (or render-error-fn render.error/minimal)]
+    (try
+      (serialize-body (err-fn error req))
+      (catch Throwable e2
+        (when (lifecycle/fatal-error? e2) (throw e2))
+        (t/error! {:id  :hyper.error/render-error
+                   :msg "Error in :render-error handler; falling back to minimal"}
+                  e2)
+        (serialize-body (render.error/minimal error req))))))
+
 (defn safe-render
   "Safely render a view with an error boundary.
 
-   On exception, logs via telemere and delegates UI rendering to
-   `render-error-fn`, a function `(fn [error req] -> hiccup)`.  The fn is
-   invoked as an `IFn`, so a Var pointing at a renderer (e.g.
+   On exception (or non-fatal Throwable), logs via telemere and delegates UI
+   rendering to `render-error-fn`, a function `(fn [error req] -> hiccup)`.
+   The fn is invoked as an `IFn`, so a Var pointing at a renderer (e.g.
    `#'my.app/error-page`) works transparently and picks up redefinitions
    without restarting the server."
   [render-fn req render-error-fn]
   (try
     (render-fn req)
-    (catch Exception e
+    (catch Throwable e
+      (when (lifecycle/fatal-error? e) (throw e))
       (t/error! {:id :hyper.error/render} e)
-      (render-error-fn e req))))
+      (let [err-fn (or render-error-fn render.error/minimal)]
+        (try
+          (err-fn e req)
+          (catch Throwable e2
+            (when (lifecycle/fatal-error? e2) (throw e2))
+            (t/error! {:id  :hyper.error/render-error
+                       :msg "Error in :render-error handler; falling back to minimal"}
+                      e2)
+            (render.error/minimal e req)))))))
+
+(defn- route-mount-key
+  "Identity of a route's mount boundary: `[name path-params]` for named routes,
+   `[path]` for nameless routes (e.g. 404).  Query-param changes keep the same
+   mount key."
+  [route]
+  (when route
+    (if (:name route)
+      [(:name route) (:path-params route)]
+      [(:path route)])))
 
 (defn render-tab
   "Render the current view for a tab and return the rendered data.
@@ -365,14 +413,16 @@
          (let [mw-chain        (resolve-render-middleware app-state* route-index route)
                watch-sources   (route-watch-sources app-state* route-index route)
                watch-vals      (route-watch-values watch-sources)
-               render-error-fn (get @app-state* :render-error)
-               raw-body        (lifecycle/render-page app-state* tab-id render-fn req
-                                                      render-error-fn mw-chain)
-               ;; Framework route-level watches (global :watches, route :watches,
-               ;; auto-watched :get Var), registered AFTER render-page so they
-               ;; survive a remount's mount-scoped teardown.  Idempotent, keyed
-               ;; by source identity; wired later by setup-new-watches!.
-               _               (register-route-watches! app-state* tab-id watch-sources watch-vals)]
+               render-error-fn (or (get @app-state* :render-error) render.error/minimal)
+               raw-body        (try
+                                 (lifecycle/render-page app-state* tab-id render-fn req
+                                                        render-error-fn mw-chain)
+                                 (finally
+                                   ;; Framework route-level watches (global :watches, route
+                                   ;; :watches, auto-watched :get Var), registered in finally
+                                   ;; AFTER render-page so they survive a remount's teardown
+                                   ;; and stay wired even when rendering throws.
+                                   (register-route-watches! app-state* tab-id watch-sources watch-vals)))]
            ;; Ring response passthrough - render-fn returned a redirect,
            ;; error, or other non-hiccup response; pass it through as-is.
            (if (and (map? raw-body) (:status raw-body))
@@ -382,26 +432,35 @@
              ;; register actions during realization.  We must read
              ;; *rendered-actions* AFTER serialization so the accumulator
              ;; captures every action the render produced.
-             (let [body        (unwrap-body raw-body)
-                   body-html   (if (vector? body)
-                                 (c/html body)
-                                 (apply str (map c/html body)))
-                   title-spec  (when (and (seq route-index) route)
-                                 (routes/find-route-title route-index (:name route)))
-                   title       (routes/resolve-title title-spec req)
-                   head        (resolve-full-head app-state* req)
-                   ;; Serialize the head here too, before the accumulators
-                   ;; are read and the overlay is flushed, so its lazy
-                   ;; nodes read the same snapshot as the body and their
-                   ;; cursor reads are tracked.
-                   head-html   (some-> head c/html)
-                   declared    @context/*declared-signals*
-                   subview-ids @context/*registered-subview-ids*
-                   pending-svs @context/*pending-subviews*
-                   page-paths  @context/*page-cursor-paths*
-                   render-info {:html    body-html
-                                :actions @context/*rendered-actions*}
-                   overlay     (context/current-overlay)]
+             (let [[body-html title head-html]
+                   (try
+                     (let [body-html  (serialize-body raw-body)
+                           title-spec (when (and (seq route-index) route)
+                                        (routes/find-route-title route-index (:name route)))
+                           title      (routes/resolve-title title-spec req)
+                           head       (resolve-full-head app-state* req)
+                           ;; Serialize the head here too, before the accumulators
+                           ;; are read and the overlay is flushed, so its lazy
+                           ;; nodes read the same snapshot as the body and their
+                           ;; cursor reads are tracked.
+                           head-html  (some-> head c/html)]
+                       [body-html title head-html])
+                     (catch Throwable e
+                       (when (lifecycle/fatal-error? e) (throw e))
+                       (context/mark-render-errored!)
+                       (t/error! {:id :hyper.error/render} e)
+                       [(render-error-html render-error-fn e req) nil nil]))
+                   errored?                    (context/render-errored?)
+                   cur-mount                   (route-mount-key route)
+                   prev-mount                  (get-in @app-state* [:tabs tab-id :last-render-mount])
+                   mount-changed?              (and (some? prev-mount) (not= prev-mount cur-mount))
+                   declared                    @context/*declared-signals*
+                   subview-ids                 @context/*registered-subview-ids*
+                   pending-svs                 @context/*pending-subviews*
+                   page-paths                  @context/*page-cursor-paths*
+                   render-info                 {:html    body-html
+                                                :actions @context/*rendered-actions*}
+                   overlay                     (context/current-overlay)]
                ;; Flush default-value inits and any other cursor writes
                ;; from the overlay to the live atom, then commit subviews,
                ;; page cursor paths, and render actions in a single swap.
@@ -419,7 +478,13 @@
                                                   (-> tab
                                                       (cond-> (seq pending-svs)
                                                         (update :subviews merge pending-svs))
-                                                      (assoc :page-cursor-paths page-paths)
+                                                      ;; On error, reset :page-cursor-paths to nil so the
+                                                      ;; watcher's coarse fallback re-renders on any cursor
+                                                      ;; change (the error may have occurred before cursors
+                                                      ;; were read).
+                                                      (assoc :page-cursor-paths (when-not errored? page-paths)
+                                                             :render-error?     errored?
+                                                             :last-render-mount cur-mount)
                                                       (update :renders actions/record-render-in render-info))))
                                      state)))]
                  (watch/catch-up-page-paths! tab-id seen commit page-paths)
@@ -430,7 +495,9 @@
                   :url                    url
                   :declared-signals       declared
                   :registered-subview-ids subview-ids
-                  :render-version         (get-in state [:tabs tab-id :renders :page :version])}))))
+                  :render-version         (get-in state [:tabs tab-id :renders :page :version])
+                  :errored?               errored?
+                  :mount-changed?         mount-changed?}))))
          (finally
            (pop-thread-bindings)))))))
 

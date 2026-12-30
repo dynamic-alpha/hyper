@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Bug Fixes
+
+- SSE render errors - Render errors over SSE (including `AssertionError`,
+  `:title`/`:head`/serialization errors, non-3xx Ring responses, and partial
+  renders) now always invoke `:render-error`, clear `navigating?*`, and keep
+  watches alive so the page recovers when a watch or cursor updates.
+
 ## 0.5.0 — 2026-12-29
 
 ### Upgrading

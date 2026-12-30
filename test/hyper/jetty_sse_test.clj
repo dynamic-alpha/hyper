@@ -815,3 +815,194 @@
               (stop))))
         (finally
           (h/stop! stop))))))
+
+(defn- POST [^HttpClient client url body]
+  (.send client
+         (.. (HttpRequest/newBuilder (URI/create url))
+             (header "Content-Type" "application/json")
+             (POST (HttpRequest$BodyPublishers/ofString body))
+             (build))
+         (HttpResponse$BodyHandlers/ofString)))
+
+(deftest sse-navigation-error-calls-render-error-clears-navigating-and-recovers-on-watch
+  (testing "SSE navigation to a route that throws AssertionError invokes :render-error,
+            clears navigating?*, and recovers automatically when a route :watch triggers"
+    (let [port    (free-port)
+          app*    (atom (state/init-state))
+          ready*  (atom false)
+          errors  (atom [])
+          page-a  (fn [_] [:div "page-a"])
+          page-b  (fn [_]
+                    (assert @ready* "not ready yet")
+                    [:div "page-b-ready"])
+          handler (h/create-handler
+                    [["/a" {:name :a :get page-a}]
+                     ["/b" {:name :b :get page-b :watches [ready*]}]]
+                    :app-state app*
+                    :render-error (fn [e _req]
+                                    (swap! errors conj (ex-message e))
+                                    [:div.custom-error "ERR:" (ex-message e)]))
+          stop    (h/start! handler {:port port})
+          client  (cookie-client)
+          base    (str "http://localhost:" port)]
+      (try
+        (let [page-resp (GET client (str base "/a?tab-id=T") (HttpResponse$BodyHandlers/ofString))]
+          (is (= 200 (.statusCode page-resp)))
+          (is (str/includes? (.body page-resp) "window.hyper.endNavigation"))
+          (is (str/includes? (.body page-resp) "window.hyper.endNavigation()")))
+        (let [resp                (GET client (str base "/hyper/events?tab-id=T")
+                                    (HttpResponse$BodyHandlers/ofInputStream))
+              {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
+          (try
+            (wait-until text #(str/includes? % "page-a") 3000)
+            ;; Navigate over SSE to /b which throws AssertionError
+            (is (= 200 (.statusCode (POST client (str base "/hyper/navigate?tab-id=T&path=%2Fb") ""))))
+            (let [t (wait-until text #(and (str/includes? % "ERR:Assert failed")
+                                           (str/includes? % "window.hyper.endNavigation()")) 3000)]
+              (is (seq @errors) ":render-error must be invoked")
+              (is (str/includes? t "data-hyper-url=\"/b\"") "URL updated on #hyper-app")
+              (is (str/includes? t "ERR:Assert failed") "custom :render-error HTML sent over SSE")
+              (is (str/includes? t "window.hyper.endNavigation()") "navigating?* cleared over SSE"))
+            ;; Route watch triggers — /b should re-render and recover automatically
+            (reset! ready* true)
+            (let [t (wait-until text #(str/includes? % "page-b-ready") 3000)]
+              (is (str/includes? t "page-b-ready") "route watch trigger recovers from error page")
+              (is (false? (get-in @app* [:tabs "T" :render-error?]))))
+            (finally
+              (stop))))
+        (finally
+          (h/stop! stop)))))
+
+  (testing "non-3xx Ring response during SSE navigation invokes :render-error and clears navigating?*"
+    (let [port    (free-port)
+          app*    (atom (state/init-state))
+          allow*  (atom false)
+          handler (h/create-handler
+                    [["/a" {:name :a :get (fn [_] [:div "page-a"])}]
+                     ["/b" {:name    :b
+                            :watches [allow*]
+                            :get     (fn [_]
+                                       (if @allow*
+                                         [:div "page-b-allowed"]
+                                         {:status 403 :body "Forbidden"}))}]]
+                    :app-state app*
+                    :render-error (fn [e _req]
+                                    [:div "SSE-RING-ERR:" (ex-message e)]))
+          stop    (h/start! handler {:port port})
+          client  (cookie-client)
+          base    (str "http://localhost:" port)]
+      (try
+        (is (= 200 (.statusCode (GET client (str base "/a?tab-id=T")
+                                  (HttpResponse$BodyHandlers/ofString)))))
+        (let [resp                (GET client (str base "/hyper/events?tab-id=T")
+                                    (HttpResponse$BodyHandlers/ofInputStream))
+              {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
+          (try
+            (wait-until text #(str/includes? % "page-a") 3000)
+            (is (= 200 (.statusCode (POST client (str base "/hyper/navigate?tab-id=T&path=%2Fb") ""))))
+            (let [t (wait-until text #(and (str/includes? % "SSE-RING-ERR:")
+                                           (str/includes? % "window.hyper.endNavigation()")) 3000)]
+              (is (str/includes? t "SSE-RING-ERR:"))
+              (is (str/includes? t "window.hyper.endNavigation()")))
+            ;; Watch flips :allow* -> recovers
+            (reset! allow* true)
+            (is (str/includes? (wait-until text #(str/includes? % "page-b-allowed") 3000)
+                               "page-b-allowed"))
+            (finally
+              (stop))))
+        (finally
+          (h/stop! stop))))))
+
+(deftest sse-same-route-error-preserves-reactive-watches-and-recovers
+  (testing "when a reactive region's partial render throws, :render-error is sent,
+            the region's watch stays alive, and updating the dep escalates to a
+            full render that recovers the page"
+    (let [port    (free-port)
+          app*    (atom (state/init-state))
+          src*    (atom :good)
+          handler (h/create-handler
+                    [["/" {:name :home
+                           :get  (fn [_]
+                                   [:div
+                                    (h/reactive {:key :box} [src*]
+                                                (let [v @src*]
+                                                  (when (= :bad v)
+                                                    (throw (ex-info "transient bad value" {})))
+                                                  [:span "val=" (name v)]))])}]]
+                    :app-state app*
+                    :render-error (fn [e _req]
+                                    [:div.err "PARTIAL-ERR:" (ex-message e)]))
+          stop    (h/start! handler {:port port})
+          client  (cookie-client)
+          base    (str "http://localhost:" port)]
+      (try
+        (is (= 200 (.statusCode (GET client (str base "/?tab-id=T")
+                                  (HttpResponse$BodyHandlers/ofString)))))
+        (let [resp                (GET client (str base "/hyper/events?tab-id=T")
+                                    (HttpResponse$BodyHandlers/ofInputStream))
+              {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
+          (try
+            (wait-until text #(str/includes? % "val=good") 3000)
+            ;; Trigger a partial render that throws
+            (reset! src* :bad)
+            (let [t (wait-until text #(str/includes? % "PARTIAL-ERR:transient bad value") 3000)]
+              (is (str/includes? t "PARTIAL-ERR:transient bad value"))
+              (is (str/includes? t "window.hyper.endNavigation()"))
+              (is (true? (get-in @app* [:tabs "T" :render-error?]))))
+            ;; Updating src* fires the preserved reactive watch, which escalates
+            ;; to a full render while in error and restores the page!
+            (reset! src* :recovered)
+            (let [t (wait-until text #(str/includes? % "val=recovered") 3000)]
+              (is (str/includes? t "val=recovered"))
+              (is (false? (get-in @app* [:tabs "T" :render-error?]))))
+            (finally
+              (stop))))
+        (finally
+          (h/stop! stop)))))
+
+  (testing "when a full re-render throws on the same route, existing reactive watches
+            are not swept and recover the page when they fire"
+    (let [port    (free-port)
+          app*    (atom (state/init-state))
+          flag*   (atom :ok) ;; unwatched — changing it alone triggers no render
+          src*    (atom :v1)
+          handler (h/create-handler
+                    [["/" {:name :home
+                           :get  (fn [_]
+                                   (let [_bump @(h/tab-cursor :bump 0)]
+                                     (when (= :broken @flag*)
+                                       (throw (ex-info "page broke" {})))
+                                     [:div
+                                      (h/reactive {:key :r} [src*]
+                                                  [:span "src=" (name @src*)])]))}]]
+                    :app-state app*
+                    :render-error (fn [e _req]
+                                    [:div.err "FULL-ERR:" (ex-message e)]))
+          stop    (h/start! handler {:port port})
+          client  (cookie-client)
+          base    (str "http://localhost:" port)]
+      (try
+        (is (= 200 (.statusCode (GET client (str base "/?tab-id=T")
+                                  (HttpResponse$BodyHandlers/ofString)))))
+        (let [resp                (GET client (str base "/hyper/events?tab-id=T")
+                                    (HttpResponse$BodyHandlers/ofInputStream))
+              {:keys [text stop]} (sse-reader (.body ^java.net.http.HttpResponse resp))]
+          (try
+            (wait-until text #(str/includes? % "src=v1") 3000)
+            ;; Break the full render via cursor bump while flag* is :broken
+            (reset! flag* :broken)
+            (swap! app* assoc-in [:tabs "T" :data :bump] 1)
+            (let [t (wait-until text #(str/includes? % "FULL-ERR:page broke") 3000)]
+              (is (str/includes? t "FULL-ERR:page broke"))
+              (is (true? (get-in @app* [:tabs "T" :render-error?]))))
+            ;; Clear the unwatched flag, then update ONLY the preserved reactive dep src*.
+            ;; Recovery must happen via src*'s watch escalating to a full render.
+            (reset! flag* :ok)
+            (reset! src* :v2)
+            (let [t (wait-until text #(str/includes? % "src=v2") 3000)]
+              (is (str/includes? t "src=v2"))
+              (is (false? (get-in @app* [:tabs "T" :render-error?]))))
+            (finally
+              (stop))))
+        (finally
+          (h/stop! stop))))))

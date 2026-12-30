@@ -34,6 +34,7 @@
    immutably through the lifecycle."
   (:require [hyper.context :as context]
             [hyper.forms :as forms]
+            [hyper.render.error :as render.error]
             [hyper.subview :as subview]
             [taoensso.telemere :as t]))
 
@@ -65,15 +66,39 @@
 ;; :subviews store) under a key NOT watched by setup-watchers!,
 ;; so writing it during a render never triggers a re-render loop.
 
+(defn fatal-error?
+  "True for JVM/thread-control throwables that must never be swallowed by a
+   render error boundary.  Excludes AssertionError and StackOverflowError,
+   which can originate from buggy render code and are recoverable."
+  [^Throwable t]
+  (or (and (instance? VirtualMachineError t)
+           (not (instance? StackOverflowError t)))
+      (instance? ThreadDeath t)
+      (instance? InterruptedException t)))
+
 (defn- safe
   "Call a 1-arg render fn with an error boundary, delegating to render-error-fn
-   (an IFn `(fn [error req] -> hiccup)`) on failure — mirrors render/safe-render."
-  [f render-error-fn req]
+   (an IFn `(fn [error req] -> hiccup)`) on failure — mirrors render/safe-render.
+   Catches non-fatal Throwables (including AssertionError and StackOverflowError),
+   marks `errored*` and `context/*render-errored*`, and falls back to
+   `render.error/minimal` if `render-error-fn` itself throws."
+  [f render-error-fn req errored*]
   (try
     (f req)
-    (catch Exception e
+    (catch Throwable e
+      (when (fatal-error? e) (throw e))
+      (vreset! errored* true)
+      (context/mark-render-errored!)
       (t/error! {:id :hyper.error/render} e)
-      (render-error-fn e req))))
+      (let [err-fn (or render-error-fn render.error/minimal)]
+        (try
+          (err-fn e req)
+          (catch Throwable e2
+            (when (fatal-error? e2) (throw e2))
+            (t/error! {:id  :hyper.error/render-error
+                       :msg "Error in :render-error handler; falling back to minimal"}
+                      e2)
+            (render.error/minimal e req)))))))
 
 (def run-unmount!
   "Run a stored page-view's :unmount (form-3 only), with effects allowed.
@@ -293,6 +318,7 @@
       (unmount-slot! app-state* tab-id slot))
 
     (let [reached* (volatile! #{})
+          errored* (volatile! false)
           outer-fn (reduce (fn [inner-fn layer]
                              (make-layer-fn app-state* tab-id reached* layer
                                             (get kept-views (:slot layer)) inner-fn))
@@ -306,12 +332,17 @@
                          body
                          (subview/realize body))))
           body     (try
-                     (safe realized render-error-fn req)
+                     (safe realized render-error-fn req errored*)
                      (finally
                        ;; Tear down any previously-mounted layer that an outer
-                       ;; middleware short-circuited past or threw before reaching.
-                       (doseq [slot  (reverse kept-slots)
-                               :when (not (contains? @reached* slot))]
-                         (unmount-slot! app-state* tab-id slot))))]
-      (context/guard-flush-and-activate!)
+                       ;; middleware intentionally short-circuited past (e.g. a
+                       ;; redirect).  When an outer layer threw, keep inner
+                       ;; mounts and their watches alive so a watch trigger can
+                       ;; re-render and recover.
+                       (when-not @errored*
+                         (doseq [slot  (reverse kept-slots)
+                                 :when (not (contains? @reached* slot))]
+                           (unmount-slot! app-state* tab-id slot)))))]
+      (when-not @errored*
+        (context/guard-flush-and-activate!))
       body)))

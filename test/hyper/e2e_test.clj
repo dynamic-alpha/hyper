@@ -2546,3 +2546,90 @@
             (is (true? (eval-js "window.__beforeReload")) "the admin's page did not reload")))
         (finally
           (close-browser! browser-info))))))
+
+(deftest ^:e2e sse-navigation-error-and-watch-recovery-test
+  (testing "SSE navigation errors invoke :render-error, clear navigating?*, and recover when watches fire"
+    (let [local-state* (atom (state/init-state))
+          local-port   18767
+          local-url    (str "http://localhost:" local-port)
+          ready*       (atom false)
+          box*         (atom :ok)
+          fail-action* (atom nil)
+          nav-badge    [:span#nav-state
+                        {:data-text (h/expr (if @h/navigating?* "navigating" "idle"))}]
+          wrap-fail    (fn [handler]
+                         (fn [req]
+                           (if-let [gate (and (= :action (h.ring/endpoint req)) @fail-action*)]
+                             (do (deref gate 5000 nil)
+                                 {:status 500 :headers {"Content-Type" "application/json"} :body "{\"error\":\"boom\"}"})
+                             (handler req))))
+          page-a       (fn [_]
+                         [:div#page-a
+                          nav-badge
+                          [:span#page-a-msg "Page A"]
+                          [:a (assoc (h/navigate :b) :id "go-b") "Go B"]
+                          [:a (assoc (h/navigate :c) :id "go-c") "Go C"]])
+          page-b       (fn [_]
+                         (assert @ready* "b not ready")
+                         [:div#page-b
+                          nav-badge
+                          [:span#page-b-msg "Page B ready"]
+                          (h/reactive {:key :box} [box*]
+                                      (let [v @box*]
+                                        (when (= :bad v)
+                                          (throw (ex-info "bad box" {})))
+                                        [:span#box-val "box=" (name v)]))
+                          [:a (assoc (h/navigate :a) :id "go-a") "Go A"]])
+          page-c       (fn [_] [:div#page-c nav-badge "Page C"])
+          handler      (h/create-handler
+                         [["/a" {:name :a :title "A" :get page-a}]
+                          ["/b" {:name :b :title "B" :get page-b :watches [ready*]}]
+                          ["/c" {:name :c :title "C" :get page-c}]]
+                         :app-state local-state*
+                         :middleware [wrap-fail]
+                         :render-error (fn [e _req]
+                                         [:div#error-box
+                                          nav-badge
+                                          [:span#error-msg "ERR:" (first (str/split-lines (or (ex-message e) "")))]]))
+          stop-srv     (h/start! handler {:port local-port})
+          browser-info (launch-browser)
+          ctx          (new-context browser-info)
+          page         (new-page ctx)]
+      (try
+        (w/with-page page
+          (w/navigate (str local-url "/a"))
+          (wait-for-sse)
+          (is (wait-for-text "#nav-state" "idle"))
+
+          (testing "h/navigate to a route throwing AssertionError renders :render-error and clears navigating?*"
+            (w/click "#go-b")
+            (is (wait-for-text "#error-msg" "ERR:Assert failed: b not ready" :timeout 5000))
+            (is (wait-for-text "#nav-state" "idle" :timeout 5000))
+            (is (= "/b" (eval-js "window.location.pathname"))))
+
+          (testing "triggering the route watch recovers from the error page automatically"
+            (reset! ready* true)
+            (is (wait-for-text "#page-b-msg" "Page B ready" :timeout 5000))
+            (is (wait-for-text "#box-val" "box=ok" :timeout 5000))
+            (is (wait-for-text "#nav-state" "idle" :timeout 5000)))
+
+          (testing "same-route reactive error renders :render-error and recovers via the preserved reactive watch"
+            (reset! box* :bad)
+            (is (wait-for-text "#error-msg" "ERR:bad box" :timeout 5000))
+            (is (wait-for-text "#nav-state" "idle" :timeout 5000))
+            (reset! box* :fixed)
+            (is (wait-for-text "#box-val" "box=fixed" :timeout 5000))
+            (is (wait-for-text "#nav-state" "idle" :timeout 5000)))
+
+          (testing "a failed navigation action POST sets navigating?* then clears it on 500"
+            (w/click "#go-a")
+            (is (wait-for-text "#page-a-msg" "Page A" :timeout 5000))
+            (let [gate (promise)]
+              (reset! fail-action* gate)
+              (w/click "#go-c")
+              (is (wait-for-text "#nav-state" "navigating" :timeout 5000))
+              (deliver gate true)
+              (is (wait-for-text "#nav-state" "idle" :timeout 5000)))))
+        (finally
+          (close-browser! browser-info)
+          (h/stop! stop-srv))))))

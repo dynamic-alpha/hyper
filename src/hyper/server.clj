@@ -167,6 +167,54 @@
     (Integer/toHexString (hash [@squint-core-sha (used-core-vars)]))
     (subs @squint-core-sha 0 12)))
 
+(defn- send-render-error!
+  "Last-resort SSE error delivery when rendering throws outside render-tab's
+   own boundary (e.g. a partial render failure or an invalid Ring response
+   over SSE).  Invokes `:render-error` (falling back to minimal), records any
+   actions the error page declares, marks the tab as errored with coarse
+   cursor tracking, wires any unwired watches without sweeping existing ones,
+   and sends the error fragment plus `endNavigation()` so the client never
+   stays stuck in a navigating state."
+  [app-state* session-id tab-id error trigger-render! enqueue-partial! os br-out br-stream]
+  (try
+    (let [tab             (get-in @app-state* [:tabs tab-id])
+          router          (get @app-state* :router)
+          route           (:route tab)
+          url             (when route (routes/route-url router route))
+          req             (context/context-request app-state* tab-id session-id)
+          render-error-fn (get @app-state* :render-error)
+          actions*        (atom {})
+          body-html       (binding [context/*request*          req
+                                    context/*action-idx*       (atom 0)
+                                    context/*rendered-actions* actions*]
+                            (render/render-error-html render-error-fn error req))
+          render-info     {:html body-html :actions @actions*}
+          state           (swap! app-state*
+                                 (fn [s]
+                                   (if (contains? (:tabs s) tab-id)
+                                     (update-in s [:tabs tab-id]
+                                                (fn [t]
+                                                  (-> t
+                                                      (assoc :page-cursor-paths nil
+                                                             :render-error?     true)
+                                                      (update :renders actions/record-render-in render-info))))
+                                     s)))
+          render-version  (get-in state [:tabs tab-id :renders :page :version])
+          div-attrs       (cond-> {:id "hyper-app"}
+                            url            (assoc :data-hyper-url url)
+                            render-version (assoc :data-hyper-render-version render-version))
+          body-event      (render/format-datastar-fragment
+                            (c/html [:div div-attrs (c/raw body-html)]))
+          clear-nav-event (effects/format-execute-script-event "window.hyper.endNavigation()")]
+      (subview/setup-new-watches! app-state* tab-id trigger-render! enqueue-partial!)
+      (send-sse! os br-out br-stream (str body-event clear-nav-event)))
+    (catch Throwable e2
+      (t/error! {:id   :hyper.error/renderer
+                 :msg  "Failed to send render-error fragment over SSE"
+                 :data {:hyper/tab-id tab-id}}
+                e2)
+      nil)))
+
 (defn- handle-full-render
   "Perform a full page render and send the assembled SSE events (head update,
    body fragment, signal patches).  Sweeps stale actions/reactive components
@@ -184,33 +232,43 @@
       ;; Normal render — assemble and send SSE payload
       (let [{:keys [title head-html body-html url
                     declared-signals
-                    registered-subview-ids render-version]} render-result]
-        ;; Sweep stale render-scoped subviews (reactive regions)
-        (subview/sweep-stale! app-state* tab-id registered-subview-ids)
+                    registered-subview-ids render-version
+                    errored? mount-changed?]}             render-result]
+        ;; Sweep stale render-scoped subviews (reactive regions / views).
+        ;; On a same-mount error, skip sweeping so existing watches stay alive
+        ;; and can trigger a full re-render to recover the page.  On a mount
+        ;; change (navigation), still sweep the previous route's render-scoped
+        ;; subviews so old watches do not linger.
+        (when (or (not errored?) mount-changed?)
+          (subview/sweep-stale! app-state* tab-id registered-subview-ids))
         ;; Safety net: wire any subview still without watches.  Normally a
         ;; no-op — subviews from the HTTP render are wired at connect (see
         ;; run-sse-loop!), and those registered during an SSE render by
         ;; render-tab's wire-subviews! (render-scoped) or register-subview!
         ;; (mount-scoped).
         (subview/setup-new-watches! app-state* tab-id trigger-render! enqueue-partial!)
-        (let [head-event   (render/format-head-update title head-html)
-              sig-attrs    (signal/format-signal-attrs declared-signals)
-              div-attrs    (cond-> {:id "hyper-app"}
-                             (:tree-shake? @app-state*) (assoc :data-hyper-squint-version (squint-core-version app-state*))
-                             url            (assoc :data-hyper-url url)
-                             render-version (assoc :data-hyper-render-version render-version)
-                             sig-attrs      (merge sig-attrs))
-              wrapped-html (c/html [:div div-attrs (c/raw body-html)])
-              body-event   (render/format-datastar-fragment wrapped-html)
+        (let [head-event      (render/format-head-update title head-html)
+              sig-attrs       (signal/format-signal-attrs declared-signals)
+              div-attrs       (cond-> {:id "hyper-app"}
+                                (:tree-shake? @app-state*) (assoc :data-hyper-squint-version (squint-core-version app-state*))
+                                url            (assoc :data-hyper-url url)
+                                render-version (assoc :data-hyper-render-version render-version)
+                                sig-attrs      (merge sig-attrs))
+              wrapped-html    (c/html [:div div-attrs (c/raw body-html)])
+              body-event      (render/format-datastar-fragment wrapped-html)
               ;; Keep only patches that add information beyond the body
               ;; fragment's __ifmissing declarations, so Datastar retains
               ;; client-side state it builds from the DOM (e.g. checkbox-array
               ;; signals, issue #44).
-              sig-patches  (signal/drop-ifmissing-covered-patches
-                             sig-patches declared-signals known-signals)
-              sig-event    (when (seq sig-patches)
-                             (signal/format-patch-signals-event sig-patches))
-              sse-payload  (str head-event body-event sig-event)]
+              sig-patches     (signal/drop-ifmissing-covered-patches
+                                sig-patches declared-signals known-signals)
+              sig-event       (when (seq sig-patches)
+                                (signal/format-patch-signals-event sig-patches))
+              ;; Always clear navigating?* on an error render even if
+              ;; data-hyper-url did not change.
+              clear-nav-event (when errored?
+                                (effects/format-execute-script-event "window.hyper.endNavigation()"))
+              sse-payload     (str head-event body-event sig-event clear-nav-event)]
           (send-sse! os br-out br-stream sse-payload))))))
 
 (defn- send-pending-scripts!
@@ -317,45 +375,54 @@
 
                 :else
                 (let [[client-reported
-                       current-signals] (drain-client-signals! app-state* tab-id)
+                       current-signals]  (drain-client-signals! app-state* tab-id)
                       ;; Diff against what the client already holds (last sent
                       ;; + client-reported) so round-trips aren't echoed back.
-                      known-signals     (if client-reported
-                                          (merge last-sent-signals client-reported)
-                                          last-sent-signals)
-                      sig-patches       (when (and current-signals
-                                                   (not= current-signals known-signals))
-                                          (signal/changed-signals known-signals current-signals))
-                      sent?             (try
-                                          (cond
-                                            (and (seq dirty-ids) (not full-render?))
-                                            (let [ok? (handle-partial-render app-state* tab-id dirty-ids
-                                                                             os br-out br-stream)]
-                                              (if (and (not (false? ok?)) (seq sig-patches))
-                                                (send-sse! os br-out br-stream
-                                                           (signal/format-patch-signals-event sig-patches))
-                                                ok?))
+                      known-signals      (if client-reported
+                                           (merge last-sent-signals client-reported)
+                                           last-sent-signals)
+                      sig-patches        (when (and current-signals
+                                                    (not= current-signals known-signals))
+                                           (signal/changed-signals known-signals current-signals))
+                      current-session-id (get-in @app-state* [:tabs tab-id :session-id] session-id)
+                      ;; When the page is currently showing an error view, region
+                      ;; anchors (#r_.../#v_...) are absent from the DOM — escalate
+                      ;; any partial trigger from a kept watch to a full render so
+                      ;; the page can recover.
+                      in-error?          (boolean (get-in @app-state* [:tabs tab-id :render-error?]))
+                      sent?              (try
+                                           (cond
+                                             (and (seq dirty-ids) (not full-render?) (not in-error?))
+                                             (let [ok? (handle-partial-render app-state* tab-id dirty-ids
+                                                                              os br-out br-stream)]
+                                               (if (and (not (false? ok?)) (seq sig-patches))
+                                                 (send-sse! os br-out br-stream
+                                                            (signal/format-patch-signals-event sig-patches))
+                                                 ok?))
 
-                                            (and signal-patch? (not full-render?) (empty? dirty-ids))
-                                            (when (seq sig-patches)
-                                              (send-sse! os br-out br-stream
-                                                         (signal/format-patch-signals-event sig-patches)))
+                                             (and signal-patch? (not full-render?) (empty? dirty-ids))
+                                             (when (seq sig-patches)
+                                               (send-sse! os br-out br-stream
+                                                          (signal/format-patch-signals-event sig-patches)))
 
-                                            :else
-                                            (handle-full-render app-state*
-                                                                (get-in @app-state* [:tabs tab-id :session-id] session-id)
-                                                                tab-id sig-patches
-                                                                known-signals
-                                                                trigger-render! enqueue-partial!
-                                                                os br-out br-stream))
-                                          (catch Throwable e
-                                            (t/error! {:id   :hyper.error/renderer
-                                                       :msg  "Error rendering page"
-                                                       :data {:hyper/tab-id tab-id}}
-                                                      e)
-                                            nil))
-                      script-sent?      (send-pending-scripts! scripts tab-id
-                                                               os br-out br-stream)]
+                                             :else
+                                             (handle-full-render app-state*
+                                                                 current-session-id
+                                                                 tab-id sig-patches
+                                                                 known-signals
+                                                                 trigger-render! enqueue-partial!
+                                                                 os br-out br-stream))
+                                           (catch Throwable e
+                                             (when (lifecycle/fatal-error? e) (throw e))
+                                             (t/error! {:id   :hyper.error/renderer
+                                                        :msg  "Error rendering page"
+                                                        :data {:hyper/tab-id tab-id}}
+                                                       e)
+                                             (send-render-error! app-state* current-session-id tab-id e
+                                                                 trigger-render! enqueue-partial!
+                                                                 os br-out br-stream)))
+                      script-sent?       (send-pending-scripts! scripts tab-id
+                                                                os br-out br-stream)]
                   ;; sent? is true (ok), nil (no render-fn or error), false (connection closed)
                   ;; script-sent? follows the same convention
                   (when-not (or (false? sent?) (false? script-sent?) close?)
@@ -1442,6 +1509,9 @@
     var el = document.getElementById('hyper-app');
     setNavigating(!el || url !== el.getAttribute('data-hyper-url'));
   };
+  window.hyper.endNavigation = function() {
+    setNavigating(false);
+  };
   var appEl = document.getElementById('hyper-app');
   if (appEl) {
     // Seed the initial history entry with the current title so back-navigation restores it
@@ -1551,6 +1621,7 @@ const post = async (el, seq) => {
       if (retries >= retryMaxCount) {
         console.error('hyper: action request failed', e);
         fetchEvent('retries-failed', el);
+        if (window.hyper && window.hyper.endNavigation) window.hyper.endNavigation();
         return;
       }
       fetchEvent('retrying', el);
@@ -1571,6 +1642,7 @@ const post = async (el, seq) => {
     } else {
       console.error('hyper: action request failed with status ' + r.status);
       fetchEvent('error', el, { status: String(r.status) });
+      if (window.hyper && window.hyper.endNavigation) window.hyper.endNavigation();
     }
     [...wakes].forEach((wake) => wake());
     return;

@@ -325,6 +325,23 @@
 ;; Bound to (atom {}) in render-bindings; nil during partial renders.
 (def ^:dynamic *pending-subviews* nil)
 
+;; Volatile boolean set to true when the current render hit an error boundary
+;; (page handler, realization, serialization, title, or head). Bound in
+;; render-bindings so lifecycle/render-page and render/render-tab share it
+;; without changing render-page's return shape.
+(def ^:dynamic *render-errored* nil)
+
+(defn mark-render-errored!
+  "Record that the active render hit an error boundary."
+  []
+  (some-> *render-errored* (vreset! true))
+  nil)
+
+(defn render-errored?
+  "True when the active render hit an error boundary."
+  []
+  (boolean (some-> *render-errored* deref)))
+
 ;; Render purity guard (see the full commentary near the guard fns below).
 ;; Defined here so the render-binding builders can reference it.
 (def ^:dynamic *render-guard* nil)
@@ -349,6 +366,7 @@
    #'*view-instance-ids*      (java.util.concurrent.ConcurrentHashMap/newKeySet)
    #'*registered-subview-ids* (atom #{})
    #'*pending-subviews*       (atom {})
+   #'*render-errored*         (volatile! false)
    #'*render-guard*           (make-guard (get @app-state* :render-guard :warn))
    #'*state-overlay*          {:state* (atom @app-state*)
                                :ops*   (atom [])

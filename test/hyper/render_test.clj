@@ -497,3 +497,74 @@
       (is (string? hb))
       (is (.startsWith hb ":") "SSE comment lines start with ':'")
       (is (.endsWith hb "\n\n") "SSE messages end with a blank line"))))
+
+;; ---------------------------------------------------------------------------
+;; Render error boundaries & watch preservation
+;; ---------------------------------------------------------------------------
+
+(deftest test-render-tab-error-boundaries
+  (testing "AssertionError in a page handler invokes :render-error and resets cursor tracking"
+    (let [seen-err (atom nil)
+          app*     (atom (assoc (state/init-state)
+                                :render-error (fn [e _req]
+                                                (reset! seen-err e)
+                                                [:div.err "caught: " (ex-message e)])))
+          page     (fn [_req]
+                     (assert false "precondition failed")
+                     [:div "ok"])]
+      (state/get-or-create-tab! app* "S" "T")
+      (swap! app* assoc-in [:tabs "T" :page-cursor-paths] #{[:tabs "T" :data :x]})
+      (render/register-render-fn! app* "T" page)
+      (let [res (render/render-tab app* "S" "T")]
+        (is (instance? AssertionError @seen-err))
+        (is (true? (:errored? res)))
+        (is (.contains (:body-html res) "caught: Assert failed: precondition failed"))
+        (is (nil? (get-in @app* [:tabs "T" :page-cursor-paths]))
+            "resets :page-cursor-paths to nil so coarse cursor tracking can recover")
+        (is (true? (get-in @app* [:tabs "T" :render-error?]))))))
+
+  (testing "error in route :title or :head invokes :render-error"
+    (doseq [[label route-opts app-extra]
+            [["title" {:title (fn [_] (throw (ex-info "bad title" {})))} {}]
+             ["head"  {} {:head (fn [_] (throw (ex-info "bad head" {})))}]]]
+      (testing label
+        (let [seen-err (atom nil)
+              routes   [["/b" (merge {:name :b :get (fn [_] [:div "ok"])} route-opts)]]
+              app*     (atom (merge (state/init-state)
+                                    {:routes       routes
+                                     :render-error (fn [e _req]
+                                                     (reset! seen-err e)
+                                                     [:div.err "handled:" (ex-message e)])}
+                                    app-extra))]
+          (state/get-or-create-tab! app* "S" "T")
+          (state/set-tab-route! app* "T" {:name :b :path "/b" :path-params {} :query-params {}})
+          (render/register-render-fn! app* "T" (fn [_] [:div "ok"]))
+          (let [res (render/render-tab app* "S" "T")]
+            (is (some? @seen-err))
+            (is (true? (:errored? res)))
+            (is (.contains (:body-html res) (str "handled:bad " label))))))))
+
+  (testing "a throwing :render-error falls back to minimal without escaping"
+    (let [app* (atom (assoc (state/init-state)
+                            :render-error (fn [_ _] (throw (ex-info "broken error page" {})))))]
+      (state/get-or-create-tab! app* "S" "T")
+      (render/register-render-fn! app* "T" (fn [_] (throw (ex-info "boom" {}))))
+      (let [res (render/render-tab app* "S" "T")]
+        (is (true? (:errored? res)))
+        (is (.contains (:body-html res) "Something went wrong")))))
+
+  (testing "route :watches are still registered when the target route throws AssertionError"
+    (let [src    (atom 0)
+          page-b (fn [_] (assert false "broken b") [:div @src])
+          routes [["/b" {:name :b :get page-b :watches [src]}]]
+          app*   (atom (assoc (state/init-state)
+                              :routes routes
+                              :render-error (fn [_ _] [:div "err"])))]
+      (state/get-or-create-tab! app* "S" "T")
+      (state/set-tab-route! app* "T" {:name :b :path "/b" :path-params {} :query-params {}})
+      (render/register-render-fn! app* "T" page-b)
+      (let [res (render/render-tab app* "S" "T")]
+        (is (true? (:errored? res)))
+        (is (some #(some #{src} (:deps %))
+                  (vals (get-in @app* [:tabs "T" :subviews])))
+            "route :watches must still be registered after an error render")))))

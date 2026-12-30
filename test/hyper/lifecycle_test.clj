@@ -751,7 +751,37 @@
       (is (= [:inner-mount :page-mount] @events))
       (let [r (ht/test-page page (assoc opts :cursors {:session {:user nil}}))]
         (is (= 302 (:status r)))
-        (is (= [:inner-mount :page-mount :page-unmount :inner-unmount] @events))))))
+        (is (= [:inner-mount :page-mount :page-unmount :inner-unmount] @events)))))
+
+  (testing "throwing outer middleware keeps inner mounts and their watches alive for recovery"
+    (let [events   (atom [])
+          fail?    (atom false)
+          src      (atom "v1")
+          flaky-mw (fn [handler]
+                     (fn [req]
+                       (when @fail?
+                         (throw (ex-info "transient mw error" {})))
+                       (handler req)))
+          page     (fn [_req]
+                     (h/watch! src)
+                     (h/view {:mount   (fn [] (swap! events conj :page-mount) :p)
+                              :render  (fn [_ _] [:p "val=" @src])
+                              :unmount (fn [_] (swap! events conj :page-unmount))}))
+          app      (atom (state/init-state))
+          opts     {:app-state app :render-middleware [flaky-mw]}]
+      (is (str/includes? (:body-html (ht/test-page page opts)) "val=v1"))
+      (is (= [:page-mount] @events))
+      ;; Middleware throws on re-render — page stays mounted and keeps its watch.
+      (reset! fail? true)
+      (let [err-r (ht/test-page page opts)]
+        (is (str/includes? (:body-html err-r) "Something went wrong"))
+        (is (= [:page-mount] @events) "must not unmount inner page on middleware error")
+        (is (some #{src} (:watches err-r)) "page watch must remain registered"))
+      ;; Middleware recovers — same page mount renders with updated watched value.
+      (reset! fail? false)
+      (reset! src "v2")
+      (is (str/includes? (:body-html (ht/test-page page opts)) "val=v2"))
+      (is (= [:page-mount] @events) "page did not need to remount"))))
 
 (deftest form-2-setup-actions-keep-their-ids
   (testing "an action made in form-2 setup and one made in the render fn keep
